@@ -367,6 +367,10 @@ static void print_usage()
         "\t --userhook-target-process <process name>\n"
         "\t                           Only hook the processes with this name and their descendants (can be repeated multiple times)\n"
 #endif
+#ifdef ENABLE_PLUGIN_HOOKDSL
+        "\t --hookdsl-config <file>\n"
+        "\t                           Hook DSL configuration file for the hookdsl verification plugin\n"
+#endif
 #if defined(ENABLE_PLUGIN_PROCDUMP) || defined(ENABLE_PLUGIN_PROCDUMP2)
         "\t --procdump-timeout <timeout>\n"
         "\t                           Timeout (in seconds) to finish process memory dumps\n"
@@ -543,6 +547,7 @@ static int run(int argc, char** argv)
         opt_memdump_disable_set_thread,
         opt_memdump_disable_shellcode_detect,
         opt_dll_hooks_list,
+        opt_hookdsl_config,
         opt_fileextractor_timeout,
         opt_fileextractor_hash,
         opt_fileextractor_extract,
@@ -633,6 +638,7 @@ static int run(int argc, char** argv)
         {"memdump-disable-set-thread", no_argument, NULL, opt_memdump_disable_set_thread},
         {"memdump-disable-shellcode-detect", no_argument, NULL, opt_memdump_disable_shellcode_detect},
         {"dll-hooks-list", required_argument, NULL, opt_dll_hooks_list},
+        {"hookdsl-config", required_argument, NULL, opt_hookdsl_config},
         {"fileextractor-timeout", required_argument, NULL, opt_fileextractor_timeout},
         {"fileextractor-max-size-hash", required_argument, NULL, opt_fileextractor_hash},
         {"fileextractor-max-size-extract", required_argument, NULL, opt_fileextractor_extract},
@@ -942,6 +948,11 @@ static int run(int argc, char** argv)
                 break;
             case opt_json_combase:
                 options.combase_profile = optarg;
+                break;
+#endif
+#ifdef ENABLE_PLUGIN_HOOKDSL
+            case opt_hookdsl_config:
+                options.hookdsl_config = optarg;
                 break;
 #endif
 #ifdef ENABLE_PLUGIN_MEMDUMP

@@ -108,6 +108,7 @@
 #include <map>
 #include <string>
 #include <optional>
+#include <limits>
 
 #include <config.h>
 #include <glib.h>
@@ -293,7 +294,16 @@ event_response_t hook_process_cb(
             .translate_mechanism = VMI_TM_PROCESS_DTB,
             .dtb = rh_data->target_process_dtb
         );
-        if (!get_func_addr(drakvuf, ctx, dll_base, rh_data->func_name, &rh_data->func_addr))
+        if (rh_data->use_rva)
+        {
+            if (rh_data->func_rva > std::numeric_limits<addr_t>::max() - dll_base)
+            {
+                userhook_plugin->remove_running_trap(drakvuf, info->trap);
+                return VMI_EVENT_RESPONSE_NONE;
+            }
+            rh_data->func_addr = dll_base + rh_data->func_rva;
+        }
+        else if (!get_func_addr(drakvuf, ctx, dll_base, rh_data->func_name, &rh_data->func_addr))
         {
             userhook_plugin->remove_running_trap(drakvuf, info->trap);
             return VMI_EVENT_RESPONSE_NONE;
@@ -440,6 +450,39 @@ void drakvuf_request_userhook_on_running_process(
     void* extra)
 {
     userhook::get_instance(drakvuf).request_userhook_on_running_process(drakvuf, target_process, dll_name, func_name, cb, extra);
+}
+
+void userhook::request_userhook_on_running_process_rva(
+    drakvuf_t drakvuf,
+    addr_t target_process,
+    const std::string& dll_name,
+    uint64_t rva,
+    callback_t cb,
+    void* extra)
+{
+    vmi_pid_t target_pid;
+    if (!drakvuf_get_process_pid(drakvuf, target_process, &target_pid))
+        return;
+
+    drakvuf_trap_t* trap = new drakvuf_trap_t();
+    trap->type = REGISTER;
+    trap->ttl = UNLIMITED_TTL;
+    trap->regaccess.type = CR3;
+    trap->cb = wait_for_target_process_cb;
+    trap->data = new rh_data_t(this, target_process, target_pid, dll_name, rva, cb, extra);
+    if (!add_running_trap(drakvuf, trap))
+        rh_data_t::free_trap(trap);
+}
+
+void drakvuf_request_userhook_on_running_process_rva(
+    drakvuf_t drakvuf,
+    addr_t target_process,
+    const std::string& dll_name,
+    uint64_t rva,
+    callback_t cb,
+    void* extra)
+{
+    userhook::get_instance(drakvuf).request_userhook_on_running_process_rva(drakvuf, target_process, dll_name, rva, cb, extra);
 }
 
 

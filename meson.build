@@ -168,6 +168,7 @@ subdir('src/libdrakvuf')
 subdir('src/libinjector')
 subdir('src/libusermode')
 subdir('src/libhook')
+subdir('src/libhookdsl')
 subdir('src/librepl')
 subdir('src/plugins')
 

@@ -630,6 +630,26 @@ char* win_get_process_commandline(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
     return cmdline;
 }
 
+char* win_get_process_commandline_by_pid(drakvuf_t drakvuf, addr_t eprocess_base, vmi_pid_t pid)
+{
+    addr_t peb = 0;
+    if (VMI_FAILURE == vmi_read_addr_va(drakvuf->vmi, eprocess_base + drakvuf->offsets[EPROCESS_PEB], 0, &peb) || peb == 0)
+        return NULL;
+
+    addr_t proc_params = 0;
+    if (VMI_FAILURE == vmi_read_addr_va(drakvuf->vmi, peb + drakvuf->offsets[PEB_PROCESSPARAMETERS], pid, &proc_params))
+        return NULL;
+
+    addr_t cmdline_va = proc_params + drakvuf->offsets[RTL_USER_PROCESS_PARAMETERS_COMMANDLINE];
+    unicode_string_t* cmdline_us = drakvuf_read_unicode_va(drakvuf, cmdline_va, pid);
+    if (!cmdline_us)
+        return NULL;
+
+    char* cmdline = (char*)cmdline_us->contents;
+    g_free((gpointer)cmdline_us);
+    return cmdline;
+}
+
 bool win_get_process_pid(drakvuf_t drakvuf, addr_t eprocess_base, vmi_pid_t* pid)
 {
     if ( VMI_SUCCESS == vmi_read_32_va(drakvuf->vmi, eprocess_base + drakvuf->offsets[EPROCESS_PID], 0, (uint32_t*)pid) )
@@ -2104,7 +2124,7 @@ bool win_get_pid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_
 
 bool win_get_tid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, uint32_t* tid)
 {
-    if (handle == 0 || handle == UINT64_MAX)
+    if (handle == 0 || handle == UINT64_MAX - 1)
     {
         *tid = info->proc_data.tid;
         return true;
@@ -2123,4 +2143,40 @@ bool win_get_tid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_
 
     addr_t ethread = obj + drakvuf->offsets[OBJECT_HEADER_BODY];
     return win_get_thread_id(drakvuf, ethread, tid);
+}
+
+bool win_get_pid_from_thread_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, vmi_pid_t* pid)
+{
+    if (handle == 0 || handle == UINT64_MAX - 1)
+    {
+        *pid = info->proc_data.pid;
+        return false;
+    }
+
+    if (!info->proc_data.base_addr || !pid)
+        return false;
+
+    addr_t obj = drakvuf_get_obj_by_handle(drakvuf, info->proc_data.base_addr, handle);
+    if (!obj)
+        return false;
+
+    addr_t ethread = obj + drakvuf->offsets[OBJECT_HEADER_BODY];
+    addr_t kthread = ethread + drakvuf->offsets[ETHREAD_TCB];
+
+    addr_t eprocess = 0;
+    addr_t eprocess_ptr_addr = kthread + drakvuf->offsets[KTHREAD_PROCESS];
+
+    ACCESS_CONTEXT(ctx,
+        .translate_mechanism = VMI_TM_PROCESS_PID,
+        .pid = 0,
+        .addr = eprocess_ptr_addr,
+    );
+
+    if (VMI_SUCCESS != vmi_read_addr(drakvuf->vmi, &ctx, &eprocess))
+        return false;
+
+    if (!eprocess)
+        return false;
+
+    return win_get_process_pid(drakvuf, eprocess, pid);
 }

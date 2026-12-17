@@ -142,6 +142,9 @@ typedef struct os_interface
     char* (*get_process_commandline)
     (drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t eprocess_base);
 
+    char* (*get_process_commandline_by_pid)
+    (drakvuf_t drakvuf, addr_t eprocess_base, vmi_pid_t pid);
+
     char* (*get_current_process_name)
     (drakvuf_t drakvuf, drakvuf_trap_info_t* info, bool fullpath);
 
@@ -284,6 +287,9 @@ typedef struct os_interface
 
     bool (*get_tid_from_handle)
     (drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, uint32_t* tid);
+
+    bool (*get_pid_from_thread_handle)
+    (drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, vmi_pid_t* pid);
 
     bool (*is_process_suspended)
     (drakvuf_t drakvuf, addr_t process, bool* status);

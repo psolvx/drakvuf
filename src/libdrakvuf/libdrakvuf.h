@@ -518,6 +518,11 @@ char* drakvuf_get_process_commandline(drakvuf_t drakvuf,
     drakvuf_trap_info_t* info,
     addr_t process_base) NOEXCEPT;
 
+/* Caller must free the returned string */
+char* drakvuf_get_process_commandline_by_pid(drakvuf_t drakvuf,
+    addr_t process_base,
+    vmi_pid_t pid) NOEXCEPT;
+
 bool drakvuf_get_process_pid(drakvuf_t drakvuf,
     addr_t process_base,
     vmi_pid_t* pid) NOEXCEPT;
@@ -815,6 +820,7 @@ addr_t drakvuf_get_function_return_address(drakvuf_t drakvuf, drakvuf_trap_info_
 
 bool drakvuf_get_pid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, vmi_pid_t* pid) NOEXCEPT;
 bool drakvuf_get_tid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, uint32_t* tid) NOEXCEPT;
+bool drakvuf_get_pid_from_thread_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, vmi_pid_t* pid) NOEXCEPT;
 
 /*
  * Result of a change a trap callback asks for in the guest: its registers, an injected call, a page fault, a memory

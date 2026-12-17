@@ -800,6 +800,7 @@ bool set_os_windows(drakvuf_t drakvuf)
     drakvuf->osi.get_last_error = win_get_last_error;
     drakvuf->osi.get_process_name = win_get_process_name;
     drakvuf->osi.get_process_commandline = win_get_process_commandline;
+    drakvuf->osi.get_process_commandline_by_pid = win_get_process_commandline_by_pid;
     drakvuf->osi.get_current_process_name = win_get_current_process_name;
     drakvuf->osi.get_process_userid = win_get_process_userid;
     drakvuf->osi.get_process_csdversion = win_get_process_csdversion;
@@ -847,6 +848,7 @@ bool set_os_windows(drakvuf_t drakvuf)
     drakvuf->osi.mmvad_protection = win_mmvad_protection;
     drakvuf->osi.get_pid_from_handle = win_get_pid_from_handle;
     drakvuf->osi.get_tid_from_handle = win_get_tid_from_handle;
+    drakvuf->osi.get_pid_from_thread_handle = win_get_pid_from_thread_handle;
     drakvuf->osi.get_wow_context = win_get_wow_context;
     drakvuf->osi.get_user_stack32 = win_get_user_stack32;
     drakvuf->osi.get_user_stack64 = win_get_user_stack64;

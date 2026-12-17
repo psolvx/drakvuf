@@ -256,6 +256,13 @@ if get_option('plugin-libhooktest')
     config_h.set('ENABLE_PLUGIN_LIBHOOKTEST', 1)
 endif
 
+if get_option('plugin-hookdsl')
+    plugin_sources += 'hookdsl/hookdsl.cpp'
+    plugin_sources += 'hookdsl/hookdsl_adapter.cpp'
+
+    config_h.set('ENABLE_PLUGIN_HOOKDSL', 1)
+endif
+
 
 if get_option('plugin-regmon')
     plugin_sources += 'regmon/regmon.cpp'
@@ -360,6 +367,7 @@ summary({
     'rpcmon': get_option('plugin-rpcmon'),
     'tlsmon': get_option('plugin-tlsmon'),
     'windowmon': get_option('plugin-windowmon'),
+    'hookdsl': get_option('plugin-hookdsl'),
 }, section: 'Plugins (-Dplugin-<x>)')
 
 
@@ -373,7 +381,7 @@ drakvuf_plugins = static_library('drakvuf_plugins',
     sources : plugin_sources,
     include_directories : incdir,
     dependencies : deps,
-    link_with : [libdrakvuf, libhook, libusermode],
+    link_with : [libdrakvuf, libhook, libusermode, libhookdsl],
     link_args : hardened_link_args
 )
 

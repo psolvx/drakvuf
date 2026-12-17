@@ -141,6 +141,8 @@ struct rh_data_t
     addr_t target_process;
     std::string dll_name;
     std::string func_name;
+    uint64_t func_rva;
+    bool use_rva;
     callback_t cb;
     void* extra;
 
@@ -159,7 +161,15 @@ struct rh_data_t
 
     rh_data_t(userhook* userhook_plugin, addr_t target_process, vmi_pid_t target_process_pid,
         std::string dll_name, std::string func_name, callback_t cb, void* extra):
-        target_process(target_process), dll_name(dll_name), func_name(func_name), cb(cb),
+        target_process(target_process), dll_name(dll_name), func_name(func_name),
+        func_rva(0), use_rva(false), cb(cb),
+        extra(extra), state(HOOK_FIRST_TRY), target_process_pid(target_process_pid),
+        target_process_dtb(), func_addr(), userhook_plugin(userhook_plugin) {}
+
+    rh_data_t(userhook* userhook_plugin, addr_t target_process, vmi_pid_t target_process_pid,
+        std::string dll_name, uint64_t rva, callback_t cb, void* extra):
+        target_process(target_process), dll_name(dll_name), func_name(),
+        func_rva(rva), use_rva(true), cb(cb),
         extra(extra), state(HOOK_FIRST_TRY), target_process_pid(target_process_pid),
         target_process_dtb(), func_addr(), userhook_plugin(userhook_plugin) {}
 
@@ -289,6 +299,7 @@ public:
     void register_plugin(drakvuf_t drakvuf, usermode_cb_registration reg);
     void request_usermode_hook(drakvuf_t drakvuf, const dll_view_t* dll, const plugin_target_config_entry_t* target, callback_t callback, void* extra);
     void request_userhook_on_running_process(drakvuf_t drakvuf, addr_t target_process, const std::string& dll_name, const std::string& func_name, callback_t cb, void* extra);
+    void request_userhook_on_running_process_rva(drakvuf_t drakvuf, addr_t target_process, const std::string& dll_name, uint64_t rva, callback_t cb, void* extra);
 
     bool add_running_trap(drakvuf_t drakvuf, drakvuf_trap_t* trap);
     void remove_running_trap(drakvuf_t drakvuf, drakvuf_trap_t* trap);

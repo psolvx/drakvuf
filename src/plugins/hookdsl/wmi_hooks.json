@@ -1,0 +1,157 @@
+{
+  "version": 2,
+  "profile": "win10-19041-x64",
+  "layouts": {
+    "port_message_client_id_pid": 8,
+    "port_message_client_id_tid": 16,
+    "request_namespace": 80,
+    "lrpc_client_id_pid": 496,
+    "lrpc_client_id_tid": 504
+  },
+  "modules": {
+    "wbemcore.dll": {
+      "symbols": {
+        "CWbemNamespace::CWbemNamespace": 115312,
+        "CCoreQueue::Enqueue": 109600,
+        "CAsyncReq_ExecMethodAsync::Execute": 735472
+      }
+    },
+    "rpcrt4.dll": {
+      "symbols": {
+        "LRPC_SCALL::DispatchRequest": 290720
+      }
+    }
+  },
+  "syscalls": {
+    "NtAlpcSendWaitReceivePort": {"argc": 6},
+    "NtCreateUserProcess": {"argc": 11}
+  },
+  "hooks": [
+    {
+      "id": "alpc_recv",
+      "kind": "syscall",
+      "syscall": "NtAlpcSendWaitReceivePort",
+      "process": {"image": "svchost.exe"},
+      "phases": ["entry", "return"],
+      "save": {
+        "receive_buffer": "arg4",
+        "buffer_length": "arg5"
+      },
+      "on_return": {
+        "when": "ret == 0 and receive_buffer != 0",
+        "fields": [
+          {
+            "name": "peer_pid",
+            "type": "pid",
+            "expr": "deref_u64(receive_buffer + layout.port_message_client_id_pid)"
+          },
+          {
+            "name": "peer_tid",
+            "type": "tid",
+            "expr": "deref_u64(receive_buffer + layout.port_message_client_id_tid)"
+          }
+        ]
+      },
+      "emit": "alpc_peer"
+    },
+    {
+      "id": "wmi_namespace",
+      "kind": "usermode",
+      "image": "wbemcore.dll",
+      "profile": "win10-19041-x64",
+      "symbol": "CWbemNamespace::CWbemNamespace",
+      "process": {"image": "svchost.exe"},
+      "phases": ["entry"],
+      "fields": [
+        {"name": "namespace", "type": "ptr", "expr": "arg0"},
+        {"name": "server_tid", "type": "tid", "expr": "tid"}
+      ],
+      "emit": "wmi_namespace"
+    },
+    {
+      "id": "wmi_enqueue",
+      "kind": "usermode",
+      "image": "wbemcore.dll",
+      "profile": "win10-19041-x64",
+      "symbol": "CCoreQueue::Enqueue",
+      "process": {"image": "svchost.exe"},
+      "phases": ["entry"],
+      "fields": [
+        {"name": "request", "type": "ptr", "expr": "arg1"},
+        {
+          "name": "namespace",
+          "type": "ptr",
+          "expr": "deref_ptr(arg1 + layout.request_namespace)"
+        }
+      ],
+      "emit": "wmi_enqueue"
+    },
+    {
+      "id": "wmi_worker",
+      "kind": "usermode",
+      "image": "wbemcore.dll",
+      "profile": "win10-19041-x64",
+      "symbol": "CAsyncReq_ExecMethodAsync::Execute",
+      "process": {"image": "svchost.exe"},
+      "phases": ["entry"],
+      "fields": [
+        {"name": "request", "type": "ptr", "expr": "arg0"},
+        {
+          "name": "namespace",
+          "type": "ptr",
+          "expr": "deref_ptr(arg0 + layout.request_namespace)"
+        }
+      ],
+      "emit": "wmi_worker"
+    },
+    {
+      "id": "provider_call",
+      "kind": "usermode",
+      "image": "rpcrt4.dll",
+      "profile": "win10-19041-x64",
+      "symbol": "LRPC_SCALL::DispatchRequest",
+      "process": {"image": "WmiPrvSE.exe"},
+      "phases": ["entry"],
+      "fields": [
+        {
+          "name": "caller_pid",
+          "type": "pid",
+          "expr": "deref_u64(arg0 + layout.lrpc_client_id_pid)"
+        },
+        {
+          "name": "caller_tid",
+          "type": "tid",
+          "expr": "deref_u64(arg0 + layout.lrpc_client_id_tid)"
+        }
+      ],
+      "emit": "provider_call"
+    },
+    {
+      "id": "process_create",
+      "kind": "syscall",
+      "syscall": "NtCreateUserProcess",
+      "process": {"image": "WmiPrvSE.exe"},
+      "phases": ["entry", "return"],
+      "save": {
+        "child_handle_ptr": "arg0"
+      },
+      "on_return": {
+        "when": "ret == 0",
+        "fields": [
+          {
+            "name": "child_handle",
+            "type": "handle",
+            "expr": "deref_u64(child_handle_ptr)"
+          },
+          {
+            "name": "child_pid",
+            "type": "pid",
+            "expr": "deref_u64(child_handle_ptr)",
+            "resolve": "pid_from_handle"
+          }
+        ]
+      },
+      "emit": "process_create"
+    }
+  ]
+}

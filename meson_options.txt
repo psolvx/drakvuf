@@ -56,6 +56,7 @@ option('plugin-procdump2', type : 'boolean', value : true)
 
 # Disabled by default plugins
 option('plugin-libhooktest', type : 'boolean', value : 'false')
+option('plugin-hookdsl', type : 'boolean', value : 'false')
 
 # Deprecated plugins
 option('plugin-wmimon', type : 'boolean', value : 'false')

@@ -149,6 +149,7 @@
 #include "etwmon/etwmon.h"
 #include "rebootmon/rebootmon.h"
 #include "linkmon/linkmon.h"
+#include "hookdsl/hookdsl.h"
 
 drakvuf_plugins::drakvuf_plugins(const drakvuf_t _drakvuf, output_format_t _output, os_t _os)
     : drakvuf{ _drakvuf }, output{ _output }, os{ _os }
@@ -634,6 +635,17 @@ int drakvuf_plugins::start(const drakvuf_plugin_t plugin_id,
                 case PLUGIN_ETWMON:
                 {
                     this->plugins[plugin_id] = std::make_unique<etwmon>(this->drakvuf, this->output);
+                    break;
+                }
+#endif
+#ifdef ENABLE_PLUGIN_HOOKDSL
+                case PLUGIN_HOOKDSL:
+                {
+                    hookdsl_config config =
+                    {
+                        .config_path = options->hookdsl_config,
+                    };
+                    this->plugins[plugin_id] = std::make_unique<hookdsl_plugin>(this->drakvuf, &config, this->output);
                     break;
                 }
 #endif
