@@ -68,6 +68,35 @@ void emit_hookdsl_events(output_format_t format,
                          hookdsl::HookRuntime& runtime,
                          const char* plugin_name = "hookdsl");
 
+struct hookdsl_syscall_entry_meta
+{
+    const char* module = nullptr;
+    int nr = 0;
+    size_t nargs = 0;
+    const char* previous_mode = nullptr;
+    std::optional<std::string> from_module;
+    std::optional<std::string> from_parent_module;
+};
+
+void emit_hookdsl_syscall_entry_events(output_format_t format,
+                                       drakvuf_t drakvuf,
+                                       drakvuf_trap_info_t* info,
+                                       hookdsl::HookRuntime& runtime,
+                                       const hookdsl_syscall_entry_meta& meta);
+
+void emit_hookdsl_syscall_return_events(output_format_t format,
+                                        drakvuf_t drakvuf,
+                                        drakvuf_trap_info_t* info,
+                                        hookdsl::HookRuntime& runtime,
+                                        int nr,
+                                        const char* ret_info);
+
+void emit_hookdsl_apimon_events(output_format_t format,
+                                drakvuf_t drakvuf,
+                                drakvuf_trap_info_t* info,
+                                hookdsl::HookRuntime& runtime,
+                                const std::optional<std::string>& from_module);
+
 void emit_hookdsl_errors(output_format_t format,
                          drakvuf_t drakvuf,
                          drakvuf_trap_info_t* info,

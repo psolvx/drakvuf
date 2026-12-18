@@ -16,8 +16,16 @@
 #include <glib.h>
 
 #include "plugins/output_format.h"
+#include "../syscalls/parsers_win.hpp"
 
 namespace {
+
+std::string dsl_lower(std::string s)
+{
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
 
 struct HookDslReturnData : PluginResult
 {
@@ -169,8 +177,19 @@ hookdsl_plugin::hookdsl_plugin(drakvuf_t drakvuf, const hookdsl_config* config,
     {
         if (hook.kind == hookdsl::HookKind::Syscall)
         {
+            if (hook.auto_args && (!hook.syscall || !syscalls_ns::find_win_syscall(*hook.syscall)))
+            {
+                std::cerr << "Unknown Windows syscall for auto_args hook " << hook.id << "\n";
+                throw -1;
+            }
             auto& argc = syscall_argc_[*hook.syscall];
             argc = std::max(argc, hook.argc);
+        }
+        else if (hook.export_name)
+        {
+            export_targets_.insert(dsl_lower(*hook.export_name));
+            wanted_hooks_.add_hook(*hook.image, *hook.export_name, HookActions::empty(),
+                                   std::vector<std::unique_ptr<ArgumentPrinter>>{});
         }
         else
         {
@@ -360,9 +379,26 @@ event_response_t hookdsl_plugin::syscall_entry_cb(drakvuf_t drakvuf, drakvuf_tra
     if (!requirements)
         return VMI_EVENT_RESPONSE_NONE;
 
+    const syscalls_ns::syscall_t* sc = syscalls_ns::find_win_syscall(syscall);
+    size_t argc = requirements->argc;
+    if (requirements->auto_args && sc)
+        argc = std::max(argc, static_cast<size_t>(sc->num_args));
     auto ctx = make_hookdsl_context(drakvuf, info, memory_.get(),
-                                    requirements->argc, std::nullopt,
+                                    argc, std::nullopt,
                                     requirements->uses_teb);
+    if (requirements->auto_args && sc)
+    {
+        auto saved_args = ctx.args;
+        auto memory = memory_.get();
+        ctx.auto_syscall_args = [drakvuf, info, sc, saved_args = std::move(saved_args),
+                                 memory](bool is_return) -> std::optional<hookdsl::FieldMap>
+        {
+            if (is_return)
+                return std::nullopt;
+            return syscalls_ns::parse_win_syscall_args(
+                drakvuf, info, sc, saved_args, false, false, memory);
+        };
+    }
     auto pending = runtime_->invoke_syscall(syscall, ctx);
     emit_pending_events(drakvuf, info);
     attach_pending(drakvuf, info, std::move(pending), true);
@@ -377,20 +413,35 @@ event_response_t hookdsl_plugin::usermode_entry_impl(drakvuf_t drakvuf,
     if (!runtime_ || is_stopping())
         return VMI_EVENT_RESPONSE_NONE;
 
-    auto it = usermode_targets_.find(target_name);
-    if (it == usermode_targets_.end())
-        return VMI_EVENT_RESPONSE_NONE;
-
-    const auto& target = it->second;
     const std::string image = hookdsl_process_image(info);
-    auto requirements = runtime_->usermode_requirements(target.image, target.rva, image);
-    if (!requirements)
-        return VMI_EVENT_RESPONSE_NONE;
+    std::optional<hookdsl::HookRequirements> requirements;
+    std::vector<hookdsl::PendingInvocation> pending;
 
-    auto ctx = make_hookdsl_context(drakvuf, info, memory_.get(),
-                                    requirements->argc, std::nullopt,
-                                    requirements->uses_teb);
-    auto pending = runtime_->invoke_usermode(target.image, target.rva, ctx);
+    if (auto it = usermode_targets_.find(target_name); it != usermode_targets_.end())
+    {
+        const auto& target = it->second;
+        requirements = runtime_->usermode_requirements(target.image, target.rva, image);
+        if (!requirements)
+            return VMI_EVENT_RESPONSE_NONE;
+        auto ctx = make_hookdsl_context(drakvuf, info, memory_.get(),
+                                        requirements->argc, std::nullopt,
+                                        requirements->uses_teb);
+        pending = runtime_->invoke_usermode(target.image, target.rva, ctx);
+    }
+    else if (export_targets_.count(dsl_lower(target_name)))
+    {
+        requirements = runtime_->usermode_requirements_symbol(target_name, image);
+        if (!requirements)
+            return VMI_EVENT_RESPONSE_NONE;
+        auto ctx = make_hookdsl_context(drakvuf, info, memory_.get(),
+                                        requirements->argc, std::nullopt,
+                                        requirements->uses_teb);
+        pending = runtime_->invoke_usermode_export(target_name, ctx);
+    }
+    else
+    {
+        return VMI_EVENT_RESPONSE_NONE;
+    }
     emit_pending_events(drakvuf, info);
     attach_pending(drakvuf, info, std::move(pending), false);
     emit_errors(drakvuf, info);
@@ -433,6 +484,26 @@ event_response_t hookdsl_plugin::usermode_return_cb(drakvuf_t drakvuf,
     auto ctx = make_hookdsl_context(
         drakvuf, info, plugin->memory_.get(), 0,
         info && info->regs ? std::optional<uint64_t>(info->regs->rax) : std::nullopt);
+
+    if (params->pending->hook && params->pending->hook->auto_args && params->pending->hook->syscall)
+    {
+        const auto* sc = syscalls_ns::find_win_syscall(*params->pending->hook->syscall);
+        if (sc)
+        {
+            auto saved_args = params->pending->args;
+            const uint64_t retval = info && info->regs ? static_cast<uint64_t>(info->regs->rax) : 0;
+            auto memory = plugin->memory_.get();
+            ctx.auto_syscall_args = [drakvuf, info, sc, saved_args = std::move(saved_args),
+                                     retval, memory](bool is_return) -> std::optional<hookdsl::FieldMap>
+            {
+                if (!is_return)
+                    return std::nullopt;
+                return syscalls_ns::parse_win_syscall_args(
+                    drakvuf, info, sc, saved_args, true,
+                    static_cast<int32_t>(retval) >= 0, memory);
+            };
+        }
+    }
 
     plugin->runtime_->complete_return(*params->pending, ctx);
     plugin->emit_pending_events(drakvuf, info);

@@ -41,6 +41,8 @@ fmt::Aarg hookdsl_field_arg(const hookdsl::FieldValue& value)
                                      : std::vector<std::pair<std::string, fmt::Aarg>>{};
         return fmt::Aarg(fmt::Skey(pairs));
     }
+    if (value.hex)
+        return fmt::Aarg(fmt::Xval(value.u64));
     return fmt::Aarg(fmt::Nval<unsigned long>(static_cast<unsigned long>(value.u64)));
 }
 
@@ -517,7 +519,7 @@ void emit_hookdsl_events(output_format_t format,
                 keyval("EventTID", fmt::Nval(ev.tid)),
                 keyval("EventProcess", fmt::Qstr(ev.process)),
                 keyval("Phase", fmt::Qstr(ev.phase)),
-                keyval("Fields", format_hookdsl_fields(ev.fields)));
+                keyval("args", format_hookdsl_fields(ev.fields)));
         }
         else
         {
@@ -528,7 +530,145 @@ void emit_hookdsl_events(output_format_t format,
                 keyval("EventTID", fmt::Nval(ev.tid)),
                 keyval("EventProcess", fmt::Qstr(ev.process)),
                 keyval("Phase", fmt::Qstr(ev.phase)),
-                keyval("Fields", format_hookdsl_fields(ev.fields)),
+                keyval("args", format_hookdsl_fields(ev.fields)),
+                keyval("ReplacedArgs", format_hookdsl_fields(ev.arg_replacements)));
+        }
+    }
+}
+
+void emit_hookdsl_syscall_entry_events(output_format_t format,
+                                       drakvuf_t drakvuf,
+                                       drakvuf_trap_info_t* info,
+                                       hookdsl::HookRuntime& runtime,
+                                       const hookdsl_syscall_entry_meta& meta)
+{
+    std::optional<fmt::Estr<std::string>> from_module_opt;
+    if (meta.from_module)
+        from_module_opt = fmt::Estr<std::string>(*meta.from_module);
+    std::optional<fmt::Estr<std::string>> from_parent_opt;
+    if (meta.from_parent_module)
+        from_parent_opt = fmt::Estr<std::string>(*meta.from_parent_module);
+    std::optional<fmt::Rstr<const char*>> priv_mode_opt;
+    if (meta.previous_mode)
+        priv_mode_opt = fmt::Rstr<const char*>(meta.previous_mode);
+    const char* module = meta.module ? meta.module : "";
+
+    for (auto& ev : runtime.take_events())
+    {
+        if (ev.arg_replacements.empty())
+        {
+            fmt::print(format, "syscall", drakvuf, info,
+                keyval("Module", fmt::Qstr(module)),
+                keyval("vCPU", fmt::Nval(info->vcpu)),
+                keyval("CR3", fmt::Xval(info->regs->cr3)),
+                keyval("Syscall", fmt::Nval(meta.nr)),
+                keyval("NArgs", fmt::Nval(meta.nargs)),
+                keyval("PreviousMode", priv_mode_opt),
+                keyval("FromModule", from_module_opt),
+                keyval("FromParentModule", from_parent_opt),
+                keyval("Event", fmt::Qstr(ev.event)),
+                keyval("Hook", fmt::Qstr(ev.hook)),
+                keyval("Phase", fmt::Qstr(ev.phase)),
+                keyval("args", format_hookdsl_fields(ev.fields)));
+        }
+        else
+        {
+            fmt::print(format, "syscall", drakvuf, info,
+                keyval("Module", fmt::Qstr(module)),
+                keyval("vCPU", fmt::Nval(info->vcpu)),
+                keyval("CR3", fmt::Xval(info->regs->cr3)),
+                keyval("Syscall", fmt::Nval(meta.nr)),
+                keyval("NArgs", fmt::Nval(meta.nargs)),
+                keyval("PreviousMode", priv_mode_opt),
+                keyval("FromModule", from_module_opt),
+                keyval("FromParentModule", from_parent_opt),
+                keyval("Event", fmt::Qstr(ev.event)),
+                keyval("Hook", fmt::Qstr(ev.hook)),
+                keyval("Phase", fmt::Qstr(ev.phase)),
+                keyval("args", format_hookdsl_fields(ev.fields)),
+                keyval("ReplacedArgs", format_hookdsl_fields(ev.arg_replacements)));
+        }
+    }
+}
+
+void emit_hookdsl_syscall_return_events(output_format_t format,
+                                        drakvuf_t drakvuf,
+                                        drakvuf_trap_info_t* info,
+                                        hookdsl::HookRuntime& runtime,
+                                        int nr,
+                                        const char* ret_info)
+{
+    const char* module = (info && info->trap && info->trap->breakpoint.module)
+        ? info->trap->breakpoint.module : "";
+    for (auto& ev : runtime.take_events())
+    {
+        if (ev.arg_replacements.empty())
+        {
+            fmt::print(format, "sysret", drakvuf, info,
+                keyval("Module", fmt::Qstr(module)),
+                keyval("vCPU", fmt::Nval(info->vcpu)),
+                keyval("CR3", fmt::Xval(info->regs->cr3)),
+                keyval("Syscall", fmt::Nval(nr)),
+                keyval("Ret", fmt::Xval(info->regs->rax)),
+                keyval("Info", fmt::Rstr(ret_info ? ret_info : "")),
+                keyval("Event", fmt::Qstr(ev.event)),
+                keyval("Hook", fmt::Qstr(ev.hook)),
+                keyval("Phase", fmt::Qstr(ev.phase)),
+                keyval("args", format_hookdsl_fields(ev.fields)));
+        }
+        else
+        {
+            fmt::print(format, "sysret", drakvuf, info,
+                keyval("Module", fmt::Qstr(module)),
+                keyval("vCPU", fmt::Nval(info->vcpu)),
+                keyval("CR3", fmt::Xval(info->regs->cr3)),
+                keyval("Syscall", fmt::Nval(nr)),
+                keyval("Ret", fmt::Xval(info->regs->rax)),
+                keyval("Info", fmt::Rstr(ret_info ? ret_info : "")),
+                keyval("Event", fmt::Qstr(ev.event)),
+                keyval("Hook", fmt::Qstr(ev.hook)),
+                keyval("Phase", fmt::Qstr(ev.phase)),
+                keyval("args", format_hookdsl_fields(ev.fields)),
+                keyval("ReplacedArgs", format_hookdsl_fields(ev.arg_replacements)));
+        }
+    }
+}
+
+void emit_hookdsl_apimon_events(output_format_t format,
+                                drakvuf_t drakvuf,
+                                drakvuf_trap_info_t* info,
+                                hookdsl::HookRuntime& runtime,
+                                const std::optional<std::string>& from_module)
+{
+    std::optional<fmt::Qstr<std::string>> module_opt;
+    if (from_module)
+        module_opt = fmt::Qstr<std::string>(*from_module);
+    const uint64_t rip = (info && info->regs) ? info->regs->rip : 0;
+    const uint64_t rax = (info && info->regs) ? info->regs->rax : 0;
+
+    for (auto& ev : runtime.take_events())
+    {
+        if (ev.arg_replacements.empty())
+        {
+            fmt::print(format, "apimon", drakvuf, info,
+                keyval("Event", fmt::Qstr(ev.event)),
+                keyval("Hook", fmt::Qstr(ev.hook)),
+                keyval("CalledFrom", fmt::Xval(rip)),
+                keyval("ReturnValue", fmt::Xval(rax)),
+                keyval("FromModule", module_opt),
+                keyval("Phase", fmt::Qstr(ev.phase)),
+                keyval("args", format_hookdsl_fields(ev.fields)));
+        }
+        else
+        {
+            fmt::print(format, "apimon", drakvuf, info,
+                keyval("Event", fmt::Qstr(ev.event)),
+                keyval("Hook", fmt::Qstr(ev.hook)),
+                keyval("CalledFrom", fmt::Xval(rip)),
+                keyval("ReturnValue", fmt::Xval(rax)),
+                keyval("FromModule", module_opt),
+                keyval("Phase", fmt::Qstr(ev.phase)),
+                keyval("args", format_hookdsl_fields(ev.fields)),
                 keyval("ReplacedArgs", format_hookdsl_fields(ev.arg_replacements)));
         }
     }

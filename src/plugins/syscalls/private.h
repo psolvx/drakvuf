@@ -685,8 +685,10 @@ struct wrapper_t : public call_result_t
     const syscall_t* sc = nullptr;
     const char* type = nullptr;
     uint16_t num = 0;
-    addr_t kernel_rsp; // at the entry of the syscall's function, for a return trap of a call from user mode
+    addr_t kernel_rsp = 0; // at the entry of the syscall's function, for a return trap of a call from user mode
+    std::vector<uint64_t> args;
     std::vector<hookdsl::PendingInvocation> dsl_pending;
+    bool dsl_only = false;
 };
 
 #define SYSCALL_EX(_name, _alias, _ret, ...)                     \

@@ -133,10 +133,11 @@ struct FieldValue {
     enum class Kind { UInt, String, Map };
     Kind kind = Kind::UInt;
     uint64_t u64 = 0;
+    bool hex = false;
     std::string str;
     std::shared_ptr<FieldMap> map;
 
-    static FieldValue make_uint(uint64_t value);
+    static FieldValue make_uint(uint64_t value, bool hex = false);
     static FieldValue make_string(std::string value);
     static FieldValue make_map(std::shared_ptr<FieldMap> value);
 
@@ -152,6 +153,57 @@ struct FieldMap : std::map<std::string, FieldValue> {
 };
 
 using FieldResolver = std::function<bool(const std::string&, uint64_t, FieldValue&)>;
+using AutoSyscallArgsFn = std::function<std::optional<FieldMap>(bool is_return)>;
+
+struct AutoType;
+struct AutoField {
+    std::string name;
+    uint64_t offset = 0;
+    bool optional = false;
+    std::shared_ptr<AutoType> type;   // inline value at offset
+    std::shared_ptr<AutoType> ptr_to; // read pointer at offset, parse target
+};
+
+// Bounded, metadata-driven argument value descriptor.
+// Top-level fields evaluate an expression to a raw value. Scalars/pointers are
+// returned directly unless deref is set; strings, structs, arrays and GUIDs
+// treat the raw value as an address.
+struct AutoType {
+    enum class Kind {
+        U8, U16, U32, U64,
+        I8, I16, I32, I64,
+        Bool, Ptr, Handle, Guid,
+        Ascii, Utf16, Struct, Array,
+    };
+
+    Kind kind = Kind::Ptr;
+    bool deref = false;
+    uint64_t size = 0;
+    uint64_t count = 0;
+    size_t max_depth = 2;
+    size_t max_elements = 64;
+    size_t max_bytes = 16384;
+    size_t max_string = 4096;
+    std::optional<std::string> count_expr_src;
+    std::optional<CompiledExpr> count_expr;
+    std::optional<std::string> bytes_expr_src;
+    std::optional<CompiledExpr> bytes_expr;
+    std::shared_ptr<AutoType> elem;
+    std::vector<AutoField> fields;
+};
+
+struct AutoEvalError {
+    EvalStatus status = EvalStatus::Ok;
+    ReadStatus read_status = ReadStatus::Ok;
+    uint64_t address = 0;
+    std::string error;
+};
+
+bool eval_auto_field(const AutoType& desc,
+                     const EvalContext& ctx,
+                     uint64_t raw,
+                     FieldValue& out,
+                     AutoEvalError& err);
 
 struct FieldSpec {
     std::string name;
@@ -163,6 +215,7 @@ struct FieldSpec {
     std::optional<CompiledExpr> when;
     bool optional = false;
     CompiledExpr program;
+    std::optional<AutoType> auto_type;
     std::vector<FieldSpec> fields;
 };
 
@@ -204,8 +257,10 @@ struct HookSpec {
     std::string target_label;
     std::optional<std::string> image;
     std::optional<std::string> symbol;
+    std::optional<std::string> export_name;
     std::optional<uint64_t> rva;
     std::optional<std::string> syscall;
+    bool auto_args = false;
     RetroactiveSpec retroactive;
     std::unordered_map<std::string, CompiledExpr> save;
     std::optional<CompiledExpr> entry_when;
@@ -241,6 +296,7 @@ struct HookContext {
     const MemoryReader* memory = nullptr;
     size_t ptr_size = 8;
     FieldResolver field_resolver;
+    AutoSyscallArgsFn auto_syscall_args;
 };
 
 struct PendingInvocation {
@@ -277,6 +333,7 @@ struct RuntimeError {
 struct HookRequirements {
     size_t argc = 0;
     bool uses_teb = false;
+    bool auto_args = false;
 };
 
 class HookRuntime {
@@ -289,11 +346,15 @@ public:
         const std::string& syscall, const std::string& process_image) const;
     std::optional<HookRequirements> usermode_requirements(
         const std::string& image, uint64_t rva, const std::string& process_image) const;
+    std::optional<HookRequirements> usermode_requirements_symbol(
+        const std::string& symbol, const std::string& process_image) const;
     std::vector<PendingInvocation> invoke_syscall(const std::string& syscall, const HookContext& ctx);
     std::vector<PendingInvocation> invoke_usermode(
         const std::string& image, uint64_t rva, const HookContext& ctx);
     std::vector<PendingInvocation> invoke_usermode_symbol(
         const std::string& image, const std::string& symbol, const HookContext& ctx);
+    std::vector<PendingInvocation> invoke_usermode_export(
+        const std::string& symbol, const HookContext& ctx);
     std::optional<Event> complete_return(const PendingInvocation& pending, const HookContext& ctx);
 
     std::vector<Event> take_events();
@@ -306,6 +367,7 @@ private:
     const HookProgram* program_;
     std::unordered_map<std::string, std::vector<const HookSpec*>> by_syscall_;
     std::map<std::pair<std::string, uint64_t>, std::vector<const HookSpec*>> by_usermode_;
+    std::unordered_map<std::string, std::vector<const HookSpec*>> by_export_;
 
     std::vector<PendingInvocation> invoke_hooks(const std::vector<const HookSpec*>& hooks,
                                                 const HookContext& ctx);

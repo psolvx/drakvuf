@@ -32,9 +32,20 @@ void accumulate_expr_requirements(const CompiledExpr& expr, HookRequirements& re
     req.uses_teb = req.uses_teb || expr.uses_teb;
 }
 
+void accumulate_auto_requirements(const AutoType& type, HookRequirements& req) {
+    if (type.count_expr) accumulate_expr_requirements(*type.count_expr, req);
+    if (type.bytes_expr) accumulate_expr_requirements(*type.bytes_expr, req);
+    if (type.elem) accumulate_auto_requirements(*type.elem, req);
+    for (const auto& field : type.fields) {
+        if (field.type) accumulate_auto_requirements(*field.type, req);
+        if (field.ptr_to) accumulate_auto_requirements(*field.ptr_to, req);
+    }
+}
+
 void accumulate_fields_requirements(const std::vector<FieldSpec>& fields, HookRequirements& req) {
     for (const auto& field : fields) {
         accumulate_expr_requirements(field.program, req);
+        if (field.auto_type) accumulate_auto_requirements(*field.auto_type, req);
         if (field.when)
             accumulate_expr_requirements(*field.when, req);
         accumulate_fields_requirements(field.fields, req);
@@ -43,6 +54,7 @@ void accumulate_fields_requirements(const std::vector<FieldSpec>& fields, HookRe
 
 void accumulate_hook_requirements(const HookSpec& hook, HookRequirements& req) {
     req.argc = std::max(req.argc, hook.argc);
+    req.auto_args = req.auto_args || hook.auto_args;
     for (const auto& entry : hook.save)
         accumulate_expr_requirements(entry.second, req);
     if (hook.entry_when)
@@ -55,10 +67,11 @@ void accumulate_hook_requirements(const HookSpec& hook, HookRequirements& req) {
 
 } // namespace
 
-FieldValue FieldValue::make_uint(uint64_t value) {
+FieldValue FieldValue::make_uint(uint64_t value, bool hex) {
     FieldValue out;
     out.kind = Kind::UInt;
     out.u64 = value;
+    out.hex = hex;
     return out;
 }
 
@@ -80,6 +93,8 @@ HookRuntime::HookRuntime(const HookProgram& program) : program_(&program) {
     for (const auto& hook : program_->hooks) {
         if (hook.kind == HookKind::Syscall) {
             by_syscall_[*hook.syscall].push_back(&hook);
+        } else if (hook.export_name) {
+            by_export_[lower(*hook.export_name)].push_back(&hook);
         } else {
             by_usermode_[{*hook.image, *hook.rva}].push_back(&hook);
         }
@@ -110,6 +125,13 @@ std::optional<HookRequirements> HookRuntime::usermode_requirements(
     const std::string& image, uint64_t rva, const std::string& process_image) const {
     auto it = by_usermode_.find({lower(image), rva});
     if (it == by_usermode_.end()) return std::nullopt;
+    return requirements_for_hooks(it->second, process_image);
+}
+
+std::optional<HookRequirements> HookRuntime::usermode_requirements_symbol(
+    const std::string& symbol, const std::string& process_image) const {
+    auto it = by_export_.find(lower(symbol));
+    if (it == by_export_.end()) return std::nullopt;
     return requirements_for_hooks(it->second, process_image);
 }
 
@@ -148,6 +170,13 @@ std::vector<PendingInvocation> HookRuntime::invoke_usermode_symbol(const std::st
     auto rva = resolve_usermode_symbol(image, symbol);
     if (!rva) return {};
     return invoke_usermode(image, *rva, ctx);
+}
+
+std::vector<PendingInvocation> HookRuntime::invoke_usermode_export(
+    const std::string& symbol, const HookContext& ctx) {
+    auto it = by_export_.find(lower(symbol));
+    if (it == by_export_.end()) return {};
+    return invoke_hooks(it->second, ctx);
 }
 
 std::vector<PendingInvocation> HookRuntime::invoke_hooks(const std::vector<const HookSpec*>& hooks,
@@ -190,11 +219,31 @@ std::optional<PendingInvocation> HookRuntime::run_entry(const HookSpec& hook,
         if (r.value == 0) return std::nullopt;
     }
 
-    if (hook.entry_phase && !hook.entry_fields.empty()) {
-        FieldMap fields;
-        FieldMap replacements;
-        if (!eval_fields(hook.entry_fields, ectx, hook, ctx, fields, &replacements)) return std::nullopt;
-        emit_event(hook, ctx.pid, ctx.tid, ctx.process_image, "entry", fields, replacements);
+    const bool emit_entry = hook.entry_phase && !hook.has_return;
+
+    FieldMap entry_fields;
+    FieldMap entry_replacements;
+    if (emit_entry && hook.auto_args) {
+        if (!ctx.auto_syscall_args) {
+            add_error(hook, ctx.pid, ctx.tid, "auto_args", "auto syscall argument parser unavailable");
+            return std::nullopt;
+        }
+        auto auto_fields = ctx.auto_syscall_args(false);
+        if (!auto_fields) {
+            add_error(hook, ctx.pid, ctx.tid, "auto_args", "auto syscall argument parser failed");
+            return std::nullopt;
+        }
+        entry_fields = std::move(*auto_fields);
+    }
+    if (emit_entry && !hook.entry_fields.empty()) {
+        if (!eval_fields(hook.entry_fields, ectx, hook, ctx, entry_fields, &entry_replacements))
+            return std::nullopt;
+    }
+
+    if (emit_entry)
+    {
+        emit_event(hook, ctx.pid, ctx.tid, ctx.process_image, "entry",
+                   entry_fields, entry_replacements);
     }
 
     if (hook.has_return) {
@@ -208,9 +257,6 @@ std::optional<PendingInvocation> HookRuntime::run_entry(const HookSpec& hook,
         return p;
     }
 
-    if (hook.entry_phase && hook.entry_fields.empty()) {
-        emit_event(hook, ctx.pid, ctx.tid, ctx.process_image, "entry", FieldMap{}, FieldMap{});
-    }
     return std::nullopt;
 }
 
@@ -247,6 +293,20 @@ std::optional<Event> HookRuntime::complete_return(const PendingInvocation& pendi
 
     FieldMap fields;
     FieldMap replacements;
+    if (hook.auto_args) {
+        if (!ctx.auto_syscall_args) {
+            add_error(hook, pending.server_pid, pending.server_tid, "auto_args",
+                      "auto syscall argument parser unavailable");
+            return std::nullopt;
+        }
+        auto auto_fields = ctx.auto_syscall_args(true);
+        if (!auto_fields) {
+            add_error(hook, pending.server_pid, pending.server_tid, "auto_args",
+                      "auto syscall argument parser failed");
+            return std::nullopt;
+        }
+        fields = std::move(*auto_fields);
+    }
     if (!eval_fields(hook.return_fields, ectx, hook, err_ctx, fields, &replacements)) return std::nullopt;
     return emit_event(hook, pending.server_pid, pending.server_tid,
                       pending.process_image, "return", fields, replacements);
@@ -277,7 +337,28 @@ bool HookRuntime::eval_fields(const std::vector<FieldSpec>& fields,
         }
 
         FieldValue value;
-        if (f.type == "map") {
+        if (f.auto_type) {
+            AutoEvalError aerr;
+            if (!eval_auto_field(*f.auto_type, ctx, r.value, value, aerr)) {
+                if (f.optional) continue;
+                EvalResult er;
+                er.status = aerr.status;
+                er.error = aerr.error;
+                er.read_status = aerr.read_status;
+                er.address = aerr.address;
+                add_error(hook, hook_ctx.pid, hook_ctx.tid, f.name, er);
+                return false;
+            }
+            if ((f.type == "string" && !value.is_string()) ||
+                (f.type == "map" && !value.is_map()) ||
+                (f.type != "string" && f.type != "map" && !value.is_uint()))
+            {
+                if (f.optional) continue;
+                add_error(hook, hook_ctx.pid, hook_ctx.tid, f.name,
+                          "auto field parser returned an unexpected value kind");
+                return false;
+            }
+        } else if (f.type == "map") {
             auto child = std::make_shared<FieldMap>();
             EvalContext child_ctx = ctx;
             child_ctx.parent = r.value;
@@ -315,7 +396,8 @@ bool HookRuntime::eval_fields(const std::vector<FieldSpec>& fields,
                           "string field requires a string resolver");
                 return false;
             }
-            value = FieldValue::make_uint(r.value);
+            const bool hex = f.type == "ptr" || f.type == "handle";
+            value = FieldValue::make_uint(r.value, hex);
         }
 
         out[f.name] = value;

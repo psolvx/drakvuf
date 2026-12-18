@@ -156,6 +156,7 @@ public:
 
     virtual bool stop_impl() override;
 
+    bool dsl_enabled() const { return dsl_program_ != nullptr; }
     std::optional<std::string> resolve_module(drakvuf_t drakvuf, addr_t process, addr_t addr, vmi_pid_t pid);
 
     event_response_t usermode_return_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info* info);
@@ -187,6 +188,7 @@ private:
     std::unique_ptr<DrakvufMemoryReader> dsl_memory_;
 
     std::unordered_map<std::string, dsl_usermode_target> dsl_usermode_targets_;
+    std::unordered_set<std::string> dsl_export_targets_;
     std::unordered_set<std::string> requested_dsl_targets_;
     std::vector<std::unique_ptr<dsl_running_hook_extra>> dsl_running_hook_extras_;
     std::unordered_map<uint64_t, std::unique_ptr<libhook::ReturnHook>> dsl_ret_hooks_;

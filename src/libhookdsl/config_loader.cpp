@@ -210,6 +210,154 @@ uint8_t parse_width(json_object* raw, const std::string& type, const std::string
     return infer_arg_width(type);
 }
 
+AutoType::Kind parse_auto_kind(const std::string& kind, const std::string& what) {
+    static const std::unordered_map<std::string, AutoType::Kind> kinds = {
+        {"u8", AutoType::Kind::U8},
+        {"u16", AutoType::Kind::U16},
+        {"u32", AutoType::Kind::U32},
+        {"u64", AutoType::Kind::U64},
+        {"i8", AutoType::Kind::I8},
+        {"i16", AutoType::Kind::I16},
+        {"i32", AutoType::Kind::I32},
+        {"i64", AutoType::Kind::I64},
+        {"bool", AutoType::Kind::Bool},
+        {"ptr", AutoType::Kind::Ptr},
+        {"handle", AutoType::Kind::Handle},
+        {"guid", AutoType::Kind::Guid},
+        {"ascii", AutoType::Kind::Ascii},
+        {"utf16", AutoType::Kind::Utf16},
+        {"struct", AutoType::Kind::Struct},
+        {"array", AutoType::Kind::Array},
+    };
+    auto it = kinds.find(kind);
+    if (it == kinds.end())
+        throw CompileError(what + ": unsupported auto kind '" + kind + "'");
+    return it->second;
+}
+
+bool auto_kind_is_string(AutoType::Kind kind) {
+    return kind == AutoType::Kind::Ascii || kind == AutoType::Kind::Utf16 ||
+           kind == AutoType::Kind::Guid;
+}
+
+bool auto_kind_is_map(AutoType::Kind kind) {
+    return kind == AutoType::Kind::Struct || kind == AutoType::Kind::Array;
+}
+
+std::string auto_output_type(const AutoType& type) {
+    if (auto_kind_is_string(type.kind)) return "string";
+    if (type.kind == AutoType::Kind::Array && type.elem &&
+        type.elem->kind == AutoType::Kind::U8)
+        return "string";
+    if (auto_kind_is_map(type.kind)) return "map";
+    return "u64";
+}
+
+std::shared_ptr<AutoType> parse_auto_type(json_object* raw,
+                                          const std::string& what,
+                                          const std::unordered_map<std::string, uint64_t>& layouts,
+                                          const std::unordered_set<std::string>& saved_names,
+                                          bool allow_ret,
+                                          const ExprCompileOptions& options,
+                                          int64_t& max_arg);
+
+std::shared_ptr<AutoType> parse_auto_type(json_object* raw,
+                                          const std::string& what,
+                                          const std::unordered_map<std::string, uint64_t>& layouts,
+                                          const std::unordered_set<std::string>& saved_names,
+                                          bool allow_ret,
+                                          const ExprCompileOptions& options,
+                                          int64_t& max_arg) {
+    if (!raw || json_object_get_type(raw) != json_type_object)
+        throw CompileError(what + ": auto must be an object");
+
+    auto out = std::make_shared<AutoType>();
+    out->kind = parse_auto_kind(get_str(raw, "kind"), what);
+    out->deref = get_bool(raw, "deref", false);
+
+    if (auto v = get_opt_u64(raw, "size")) out->size = *v;
+    if (auto v = get_opt_u64(raw, "count")) out->count = *v;
+
+    if (auto v = get_opt_u64(raw, "max_depth")) {
+        if (*v > 8) throw CompileError(what + ": max_depth must be <= 8");
+        out->max_depth = static_cast<size_t>(*v);
+    }
+    if (auto v = get_opt_u64(raw, "max_elements")) {
+        if (*v == 0 || *v > 65536)
+            throw CompileError(what + ": max_elements must be between 1 and 65536");
+        out->max_elements = static_cast<size_t>(*v);
+    }
+    if (auto v = get_opt_u64(raw, "max_bytes")) {
+        if (*v == 0 || *v > (1u << 20))
+            throw CompileError(what + ": max_bytes must be between 1 and 1048576");
+        out->max_bytes = static_cast<size_t>(*v);
+    }
+    if (auto v = get_opt_u64(raw, "max_string")) {
+        if (*v == 0 || *v > (1u << 20))
+            throw CompileError(what + ": max_string must be between 1 and 1048576");
+        out->max_string = static_cast<size_t>(*v);
+    }
+
+    if (auto ce = get_opt_str(raw, "count_expr")) {
+        out->count_expr_src = *ce;
+        out->count_expr = compile_expr(*ce, layouts, saved_names, allow_ret, options);
+        note_expr(*out->count_expr, max_arg);
+    }
+    if (auto be = get_opt_str(raw, "bytes_expr")) {
+        out->bytes_expr_src = *be;
+        out->bytes_expr = compile_expr(*be, layouts, saved_names, allow_ret, options);
+        note_expr(*out->bytes_expr, max_arg);
+    }
+    if (out->count_expr && out->bytes_expr)
+        throw CompileError(what + ": use either count_expr or bytes_expr, not both");
+    if (get(raw, "bytes")) throw CompileError(what + ": unsupported 'bytes' key; use bytes_expr");
+
+    if (out->kind == AutoType::Kind::Array) {
+        json_object* elem = get(raw, "elem");
+        if (!elem) throw CompileError(what + ": array requires elem");
+        out->elem = parse_auto_type(elem, what + ".elem", layouts, saved_names, allow_ret, options, max_arg);
+        if (!out->count && !out->count_expr && !out->bytes_expr)
+            throw CompileError(what + ": array requires count, count_expr, or bytes_expr");
+    } else if (get(raw, "elem")) {
+        throw CompileError(what + ": elem is only valid for array");
+    }
+
+    if (out->kind == AutoType::Kind::Struct) {
+        json_object* fields = get(raw, "fields");
+        if (!fields || json_object_get_type(fields) != json_type_array)
+            throw CompileError(what + ": struct requires fields array");
+        std::unordered_set<std::string> seen;
+        for (size_t i = 0; i < json_object_array_length(fields); ++i) {
+            json_object* fj = json_object_array_get_idx(fields, i);
+            if (!fj || json_object_get_type(fj) != json_type_object)
+                throw CompileError(what + ": struct field must be an object");
+            AutoField field;
+            field.name = get_str(fj, "name");
+            if (field.name.empty() || !seen.insert(field.name).second)
+                throw CompileError(what + ": missing or duplicate struct field name");
+            field.offset = parse_u64(get(fj, "offset"), "struct field offset");
+            field.optional = get_bool(fj, "optional", false);
+            json_object* inline_auto = get(fj, "auto");
+            json_object* ptr_to = get(fj, "ptr_to");
+            if (!!inline_auto == !!ptr_to)
+                throw CompileError(what + ": struct field '" + field.name +
+                                   "' requires exactly one of auto or ptr_to");
+            std::string fwhat = what + ".field." + field.name;
+            if (ptr_to)
+                field.ptr_to = parse_auto_type(ptr_to, fwhat, layouts, saved_names,
+                                               allow_ret, options, max_arg);
+            else
+                field.type = parse_auto_type(inline_auto, fwhat, layouts, saved_names,
+                                             allow_ret, options, max_arg);
+            out->fields.push_back(std::move(field));
+        }
+    } else if (get(raw, "fields")) {
+        throw CompileError(what + ": fields is only valid for struct");
+    }
+
+    return out;
+}
+
 std::vector<FieldSpec> parse_fields(json_object* arr,
                                     const std::unordered_map<std::string, uint64_t>& layouts,
                                     const std::unordered_set<std::string>& saved_names,
@@ -233,38 +381,66 @@ std::vector<FieldSpec> parse_fields(json_object* arr,
         FieldSpec f;
         f.name = get_str(raw, "name");
         if (f.name.empty()) throw CompileError("field name must not be empty");
-        f.type = get_opt_str(raw, "type").value_or("u64");
-        if (!allowed_types().count(f.type)) throw CompileError("unsupported field type '" + f.type + "'");
+        std::optional<std::string> declared_type = get_opt_str(raw, "type");
         f.optional = get_bool(raw, "optional", false);
-        if (auto resolve = get_opt_str(raw, "resolve")) {
-            if (resolve->empty()) throw CompileError("field resolver must not be empty");
-            auto rit = allowed_resolvers().find(*resolve);
-            if (rit == allowed_resolvers().end())
-                throw CompileError("unsupported field resolver '" + *resolve + "'");
-            if ((f.type == "string") != rit->second)
-                throw CompileError("field type '" + f.type + "' is incompatible with resolver '" + *resolve + "'");
-            if (f.type == "map")
-                throw CompileError("map field cannot use a resolver");
-            f.resolve = *resolve;
-        }
-        if (f.type == "map") {
-            json_object* children = get(raw, "fields");
-            if (!children || json_object_get_type(children) != json_type_array)
-                throw CompileError("map field '" + f.name + "' requires a fields array");
-            f.expr = get_opt_str(raw, "expr").value_or("0");
-            f.program = compile_expr(f.expr, layouts, saved_names, allow_ret, options);
-            note_expr(f.program, max_arg);
-            f.fields = parse_fields(children, layouts, saved_names, allow_ret, true, base_options, max_arg);
-        } else {
+
+        if (json_object* auto_obj = get(raw, "auto")) {
+            if (get(raw, "resolve"))
+                throw CompileError("field '" + f.name + "' cannot combine auto and resolve");
             if (get(raw, "fields"))
-                throw CompileError("non-map field '" + f.name + "' cannot have nested fields");
+                throw CompileError("field '" + f.name + "' cannot combine auto and nested fields");
+            f.auto_type = *parse_auto_type(auto_obj, "field '" + f.name + "'", layouts,
+                                           saved_names, allow_ret, options, max_arg);
+            if (declared_type) {
+                f.type = *declared_type;
+                if (!allowed_types().count(f.type))
+                    throw CompileError("unsupported field type '" + f.type + "'");
+                const std::string expected = auto_output_type(*f.auto_type);
+                if (expected == "string" && f.type != "string")
+                    throw CompileError("auto field '" + f.name + "' returns a string; type must be string");
+                if (expected == "map" && f.type != "map")
+                    throw CompileError("auto field '" + f.name + "' returns a map; type must be map");
+                if (expected == "u64" && (f.type == "string" || f.type == "map"))
+                    throw CompileError("auto field '" + f.name + "' returns a numeric value");
+            } else {
+                f.type = auto_output_type(*f.auto_type);
+            }
             f.expr = get_str(raw, "expr");
-            if (f.type == "string" && f.resolve.empty())
-                throw CompileError("string field '" + f.name + "' requires a string resolver");
-            if (f.type != "string" && !f.resolve.empty() && allowed_resolvers().at(f.resolve))
-                throw CompileError("field type '" + f.type + "' is incompatible with resolver '" + f.resolve + "'");
             f.program = compile_expr(f.expr, layouts, saved_names, allow_ret, options);
             note_expr(f.program, max_arg);
+        } else {
+            f.type = declared_type.value_or("u64");
+            if (!allowed_types().count(f.type)) throw CompileError("unsupported field type '" + f.type + "'");
+            if (auto resolve = get_opt_str(raw, "resolve")) {
+                if (resolve->empty()) throw CompileError("field resolver must not be empty");
+                auto rit = allowed_resolvers().find(*resolve);
+                if (rit == allowed_resolvers().end())
+                    throw CompileError("unsupported field resolver '" + *resolve + "'");
+                if ((f.type == "string") != rit->second)
+                    throw CompileError("field type '" + f.type + "' is incompatible with resolver '" + *resolve + "'");
+                if (f.type == "map")
+                    throw CompileError("map field cannot use a resolver");
+                f.resolve = *resolve;
+            }
+            if (f.type == "map") {
+                json_object* children = get(raw, "fields");
+                if (!children || json_object_get_type(children) != json_type_array)
+                    throw CompileError("map field '" + f.name + "' requires a fields array");
+                f.expr = get_opt_str(raw, "expr").value_or("0");
+                f.program = compile_expr(f.expr, layouts, saved_names, allow_ret, options);
+                note_expr(f.program, max_arg);
+                f.fields = parse_fields(children, layouts, saved_names, allow_ret, true, base_options, max_arg);
+            } else {
+                if (get(raw, "fields"))
+                    throw CompileError("non-map field '" + f.name + "' cannot have nested fields");
+                f.expr = get_str(raw, "expr");
+                if (f.type == "string" && f.resolve.empty())
+                    throw CompileError("string field '" + f.name + "' requires a string resolver");
+                if (f.type != "string" && !f.resolve.empty() && allowed_resolvers().at(f.resolve))
+                    throw CompileError("field type '" + f.type + "' is incompatible with resolver '" + f.resolve + "'");
+                f.program = compile_expr(f.expr, layouts, saved_names, allow_ret, options);
+                note_expr(f.program, max_arg);
+            }
         }
         if (auto replaces = get_opt_str(raw, "replaces")) {
             if (replaces->empty()) throw CompileError("field replaces must not be empty");
@@ -365,6 +541,9 @@ HookProgram compile_program_from_json(const std::string& json_text) {
         }
         std::string kind = get_str(raw, "kind");
         hook.emit = get_str(raw, "emit");
+        hook.auto_args = get_bool(raw, "auto_args", false);
+        if (hook.auto_args && kind != "syscall")
+            throw CompileError(hook.id + ": auto_args is only valid on syscall hooks");
         if (json_object* proc = get(raw, "process")) {
             if (auto img = get_opt_str(proc, "image")) hook.process_image = lower(*img);
         }
@@ -378,30 +557,40 @@ HookProgram compile_program_from_json(const std::string& json_text) {
             if (auto prof = get_opt_str(raw, "profile"); prof && *prof != program.profile) {
                 throw CompileError(hook.id + ": profile mismatch");
             }
-            auto mit = program.modules.find(*hook.image);
-            if (mit == program.modules.end()) {
-                throw CompileError(hook.id + ": module '" + *hook.image + "' not in profile");
-            }
-            hook.symbol = get_opt_str(raw, "symbol");
-            if (json_object* rv = get(raw, "rva")) hook.rva = parse_u64(rv, "rva");
-            if (hook.symbol) {
-                auto sit = mit->second.symbols.find(*hook.symbol);
-                if (sit == mit->second.symbols.end()) {
-                    throw CompileError(hook.id + ": symbol '" + *hook.symbol + "' not in module");
+            if (auto exp = get_opt_str(raw, "export")) {
+                if (exp->empty()) throw CompileError(hook.id + ": export must not be empty");
+                if (hook.image->empty()) throw CompileError(hook.id + ": image must not be empty");
+                if (get(raw, "symbol") || get(raw, "rva"))
+                    throw CompileError(hook.id + ": export cannot be combined with symbol or rva");
+                hook.export_name = *exp;
+                hook.target_label = *hook.image + "!" + *exp;
+            } else {
+                auto mit = program.modules.find(*hook.image);
+                if (mit == program.modules.end()) {
+                    throw CompileError(hook.id + ": module '" + *hook.image + "' not in profile");
                 }
-                if (hook.rva && *hook.rva != sit->second) {
-                    throw CompileError(hook.id + ": rva conflicts with symbol");
+                hook.symbol = get_opt_str(raw, "symbol");
+                if (json_object* rv = get(raw, "rva")) hook.rva = parse_u64(rv, "rva");
+                if (hook.symbol) {
+                    auto sit = mit->second.symbols.find(*hook.symbol);
+                    if (sit == mit->second.symbols.end()) {
+                        throw CompileError(hook.id + ": symbol '" + *hook.symbol + "' not in module");
+                    }
+                    if (hook.rva && *hook.rva != sit->second) {
+                        throw CompileError(hook.id + ": rva conflicts with symbol");
+                    }
+                    hook.rva = sit->second;
                 }
-                hook.rva = sit->second;
+                if (!hook.rva) throw CompileError(hook.id + ": usermode hook needs export, symbol, or rva");
+                std::ostringstream label;
+                label << *hook.image << "!" << hook.symbol.value_or("rva") << "@0x" << std::hex << *hook.rva;
+                hook.target_label = label.str();
             }
-            if (!hook.rva) throw CompileError(hook.id + ": usermode hook needs symbol or rva");
-            std::ostringstream label;
-            label << *hook.image << "!" << hook.symbol.value_or("rva") << "@0x" << std::hex << *hook.rva;
-            hook.target_label = label.str();
         } else if (kind == "syscall") {
             hook.kind = HookKind::Syscall;
             std::string sc = get_str(raw, "syscall");
-            if (!program.syscall_argc.count(sc)) throw CompileError(hook.id + ": unknown syscall '" + sc + "'");
+            if (!program.syscall_argc.count(sc) && !hook.auto_args)
+                throw CompileError(hook.id + ": unknown syscall '" + sc + "'");
             hook.syscall = sc;
             hook.target_label = "syscall:" + sc;
         } else {
@@ -415,6 +604,8 @@ HookProgram compile_program_from_json(const std::string& json_text) {
             if (hook.retroactive.enabled) {
                 if (hook.kind != HookKind::Usermode)
                     throw CompileError(hook.id + ": retroactive hooks must be usermode hooks");
+                if (hook.export_name)
+                    throw CompileError(hook.id + ": retroactive hooks require symbol or rva");
                 hook.retroactive.filter = parse_retroactive_filter(get(retro, "filter"), hook.id);
             }
         }
@@ -467,6 +658,8 @@ HookProgram compile_program_from_json(const std::string& json_text) {
             has_phases = true;
         } else if (on_return) {
             phases = {"entry", "return"};
+        } else if (hook.auto_args) {
+            phases = {"entry", "return"};
         } else {
             phases = {"entry"};
         }
@@ -483,10 +676,10 @@ HookProgram compile_program_from_json(const std::string& json_text) {
         if (!hook.entry_phase && !hook.has_return) {
             throw CompileError(hook.id + ": at least one phase is required");
         }
-        if (hook.has_return && !on_return) {
+        if (hook.has_return && !on_return && !hook.auto_args) {
             throw CompileError(hook.id + ": return phase requires on_return");
         }
-        if (raw_fields && hook.has_return) {
+        if (raw_fields && hook.has_return && !hook.auto_args) {
             throw CompileError(hook.id + ": fields are not allowed on hooks with a return phase");
         }
         if (raw_fields && !hook.entry_phase) {

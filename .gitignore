@@ -60,3 +60,7 @@ src/librepl/libdrakvuf.py
 # meson
 build/*
 clang_output*
+
+# rust helper build artifacts / local offline vendor tree
+scripts/win32-metadata-gen/target/
+scripts/win32-metadata-gen/vendor/

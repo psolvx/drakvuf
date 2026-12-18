@@ -12,6 +12,10 @@ if get_option('plugin-syscalls') or get_option('plugin-apimon') or get_option('p
     plugin_sources += 'hookdsl/hookdsl_adapter.cpp'
 endif
 
+if get_option('plugin-syscalls') or get_option('plugin-hookdsl')
+    plugin_sources += 'syscalls/parsers_win.cpp'
+endif
+
 if get_option('plugin-syscalls')
     plugin_sources += 'syscalls/syscalls.cpp'
     plugin_sources += 'syscalls/win.cpp'

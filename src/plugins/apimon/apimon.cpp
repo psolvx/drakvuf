@@ -295,8 +295,13 @@ void apimon::dsl_wanted_hooks_for_dll(
 
 void apimon::dsl_emit_events(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
-    if (dsl_runtime_)
-        emit_hookdsl_events(m_output_format, drakvuf, info, *dsl_runtime_, "apimon");
+    if (!dsl_runtime_)
+        return;
+    std::optional<std::string> from_module;
+    if (info && info->regs)
+        from_module = resolve_module(drakvuf, info->proc_data.base_addr,
+            info->regs->rip, info->proc_data.pid);
+    emit_hookdsl_apimon_events(m_output_format, drakvuf, info, *dsl_runtime_, from_module);
 }
 
 void apimon::dsl_emit_errors(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
@@ -360,20 +365,35 @@ event_response_t apimon::dsl_usermode_entry_impl(drakvuf_t drakvuf,
     if (!dsl_runtime_ || is_stopping())
         return VMI_EVENT_RESPONSE_NONE;
 
-    auto it = dsl_usermode_targets_.find(target_name);
-    if (it == dsl_usermode_targets_.end())
-        return VMI_EVENT_RESPONSE_NONE;
-
-    const auto& target = it->second;
     const std::string image = hookdsl_process_image(info);
-    auto requirements = dsl_runtime_->usermode_requirements(target.image, target.rva, image);
-    if (!requirements)
-        return VMI_EVENT_RESPONSE_NONE;
+    std::vector<hookdsl::PendingInvocation> pending;
 
-    auto ctx = make_hookdsl_context(drakvuf, info, dsl_memory_.get(),
-                                    requirements->argc, std::nullopt,
-                                    requirements->uses_teb);
-    auto pending = dsl_runtime_->invoke_usermode(target.image, target.rva, ctx);
+    if (auto it = dsl_usermode_targets_.find(target_name); it != dsl_usermode_targets_.end())
+    {
+        const auto& target = it->second;
+        auto requirements = dsl_runtime_->usermode_requirements(target.image, target.rva, image);
+        if (!requirements)
+            return VMI_EVENT_RESPONSE_NONE;
+        auto ctx = make_hookdsl_context(drakvuf, info, dsl_memory_.get(),
+                                        requirements->argc, std::nullopt,
+                                        requirements->uses_teb);
+        pending = dsl_runtime_->invoke_usermode(target.image, target.rva, ctx);
+    }
+    else
+    {
+        std::string key = target_name;
+        std::transform(key.begin(), key.end(), key.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!dsl_export_targets_.count(key))
+            return VMI_EVENT_RESPONSE_NONE;
+        auto requirements = dsl_runtime_->usermode_requirements_symbol(target_name, image);
+        if (!requirements)
+            return VMI_EVENT_RESPONSE_NONE;
+        auto ctx = make_hookdsl_context(drakvuf, info, dsl_memory_.get(),
+                                        requirements->argc, std::nullopt,
+                                        requirements->uses_teb);
+        pending = dsl_runtime_->invoke_usermode_export(target_name, ctx);
+    }
     dsl_emit_events(drakvuf, info);
     dsl_attach_pending(drakvuf, info, std::move(pending));
     dsl_emit_errors(drakvuf, info);
@@ -523,12 +543,15 @@ static void on_dll_discovered(drakvuf_t drakvuf, const std::string& dll_name, co
         vmi_dtb_to_pid(vmi, dll->dtb, &pid);
     }
 
-    fmt::print(plugin->m_output_format, "apimon", drakvuf, nullptr,
-        keyval("Event", fmt::Rstr("dll_discovered")),
-        keyval("DllName", fmt::Estr(dll_name)),
-        keyval("DllBase", fmt::Xval(dll->real_dll_base)),
-        keyval("PID", fmt::Nval(pid))
-    );
+    if (!plugin->dsl_enabled())
+    {
+        fmt::print(plugin->m_output_format, "apimon", drakvuf, nullptr,
+            keyval("Event", fmt::Rstr("dll_discovered")),
+            keyval("DllName", fmt::Estr(dll_name)),
+            keyval("DllBase", fmt::Xval(dll->real_dll_base)),
+            keyval("PID", fmt::Nval(pid))
+        );
+    }
 
     plugin->wanted_hooks.visit_hooks_for(dll_name, [&](const auto& e)
     {
@@ -544,7 +567,8 @@ static void on_dll_discovered(drakvuf_t drakvuf, const std::string& dll_name, co
 static void on_dll_hooked(drakvuf_t drakvuf, const dll_view_t* dll, const std::vector<hook_target_view_t>& targets, void* extra)
 {
     apimon* plugin = (apimon*)extra;
-    print_addresses(drakvuf, plugin, dll, targets);
+    if (!plugin->dsl_enabled())
+        print_addresses(drakvuf, plugin, dll, targets);
     PRINT_DEBUG("[APIMON] DLL hooked - done\n");
 }
 
@@ -629,17 +653,29 @@ apimon::apimon(drakvuf_t drakvuf, const apimon_config* c, output_format_t output
             if (hook.kind != hookdsl::HookKind::Usermode)
                 continue;
 
-            dsl_usermode_targets_[hook.id] = {*hook.image, *hook.rva, hook.argc};
-            dsl_wanted_hooks.add_hook(*hook.image, hook.id, *hook.rva, HookActions::empty(),
-                                      std::vector<std::unique_ptr<ArgumentPrinter>>{});
+            if (hook.export_name)
+            {
+                std::string key = *hook.export_name;
+                std::transform(key.begin(), key.end(), key.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                dsl_export_targets_.insert(std::move(key));
+                dsl_wanted_hooks.add_hook(*hook.image, *hook.export_name, HookActions::empty(),
+                                          std::vector<std::unique_ptr<ArgumentPrinter>>{});
+            }
+            else
+            {
+                dsl_usermode_targets_[hook.id] = {*hook.image, *hook.rva, hook.argc};
+                dsl_wanted_hooks.add_hook(*hook.image, hook.id, *hook.rva, HookActions::empty(),
+                                          std::vector<std::unique_ptr<ArgumentPrinter>>{});
+            }
             if (hook.retroactive.enabled)
                 has_retroactive = true;
         }
     }
 
-    // Preserve APIMON's default hooks only when no DSL usermode hooks were requested.
-    // An explicit hooks file is still loaded alongside DSL rules.
-    if (c->dll_hooks_list || (dsl_wanted_hooks.empty() && !has_retroactive))
+    // When a hookdsl config is provided it replaces the legacy APIMON hook list/output.
+    if (!c->hookdsl_config &&
+        (c->dll_hooks_list || (dsl_wanted_hooks.empty() && !has_retroactive)))
     {
         try
         {

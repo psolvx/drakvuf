@@ -539,9 +539,370 @@ void test_retroactive_config() {
     })", "empty retroactive filter rejected");
 }
 
+void test_auto_parsing() {
+    const std::string cfg = R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {"NtTestAuto": {"argc": 8}},
+      "hooks": [{
+        "id": "auto", "kind": "syscall", "syscall": "NtTestAuto", "emit": "auto",
+        "fields": [
+          {"name": "raw", "expr": "arg0", "auto": {"kind": "u32"}},
+          {"name": "deref", "expr": "arg1", "auto": {"kind": "u32", "deref": true}},
+          {"name": "name", "expr": "arg2", "auto": {"kind": "utf16", "max_string": 32}},
+          {"name": "path", "expr": "arg3", "auto": {"kind": "ascii", "max_string": 32}},
+          {"name": "guid", "expr": "arg4", "auto": {"kind": "guid"}},
+          {"name": "buf", "expr": "arg6", "auto": {
+            "kind": "array", "elem": {"kind": "u16"},
+            "count_expr": "arg5", "max_elements": 4, "max_bytes": 16
+          }},
+          {"name": "packet", "expr": "arg7", "auto": {
+            "kind": "struct", "size": 24,
+            "fields": [
+              {"name": "a", "offset": 0, "auto": {"kind": "u32"}},
+              {"name": "b", "offset": 8, "ptr_to": {"kind": "utf16", "max_string": 32}},
+              {"name": "nested", "offset": 16, "auto": {
+                "kind": "struct", "size": 8,
+                "fields": [
+                  {"name": "x", "offset": 0, "auto": {"kind": "u32"}},
+                  {"name": "y", "offset": 4, "auto": {"kind": "u16"}}
+                ]
+              }}
+            ]
+          }},
+          {"name": "opt_bad", "expr": "0xdeadbeef", "optional": true,
+           "auto": {"kind": "u64", "deref": true}}
+        ]
+      }]
+    })JSON";
+    auto program = compile_program_from_json(cfg);
+    HookRuntime rt(program);
+    TestMemory mem;
+    mem.map(1, 0x1000, 0x100);
+    mem.map(1, 0x2000, 0x200);
+    mem.map(1, 0x2100, 0x100);
+    mem.map(1, 0x2200, 0x100);
+    mem.map(1, 0x2300, 0x100);
+    mem.map(1, 0x3000, 0x100);
+    mem.map(1, 0x4000, 0x100);
+
+    mem.write_bytes(1, 0x1000, {0xdd, 0xcc, 0xbb, 0xaa});
+    auto write_utf16 = [&](uint64_t addr, const std::string& s) {
+        std::vector<uint8_t> bytes;
+        for (unsigned char c : s) { bytes.push_back(c); bytes.push_back(0); }
+        bytes.push_back(0); bytes.push_back(0);
+        mem.write_bytes(1, addr, bytes);
+    };
+    auto write_ascii = [&](uint64_t addr, const std::string& s) {
+        std::vector<uint8_t> bytes(s.begin(), s.end());
+        bytes.push_back(0);
+        mem.write_bytes(1, addr, bytes);
+    };
+    write_utf16(0x2000, "C:\\temp\\x");
+    write_ascii(0x2100, "hello");
+    mem.write_bytes(1, 0x2200, {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10});
+    mem.write_bytes(1, 0x3000, {0x11, 0x11, 0x22, 0x22, 0x33, 0x33});
+    mem.write_bytes(1, 0x4000, {0x88, 0x77, 0x66, 0x55});
+    mem.write_u64(1, 0x4008, 0x2300);
+    mem.write_bytes(1, 0x4010, {0xef, 0xbe, 0xad, 0xde, 0x34, 0x12, 0x00, 0x00});
+    write_utf16(0x2300, "inner");
+
+    HookContext ctx;
+    ctx.pid = 1; ctx.tid = 2; ctx.process_image = "test.exe";
+    ctx.args = {0x123456789ULL, 0x1000, 0x2000, 0x2100, 0x2200, 3, 0x3000, 0x4000};
+    ctx.address_space.pid = 1;
+    ctx.address_space.dtb = 0x1000;
+    ctx.memory = &mem;
+
+    rt.invoke_syscall("NtTestAuto", ctx);
+    check(rt.errors.empty(), "auto parsing produced no errors");
+    check(rt.events.size() == 1, "auto hook emitted");
+    const auto& f = rt.events[0].fields;
+    check(f.at("raw") == 0x23456789ULL, "auto scalar from raw arg");
+    check(f.at("deref") == 0xaabbccddULL, "auto scalar deref");
+    check(f.at("name").is_string() && f.at("name").str == "C:\\temp\\x", "auto utf16 string");
+    check(f.at("path").is_string() && f.at("path").str == "hello", "auto ascii string");
+    check(f.at("guid").is_string() &&
+          f.at("guid").str == "04030201-0605-0807-090a-0b0c0d0e0f10", "auto guid");
+    check(f.at("buf").is_map() && f.at("buf").map->size() == 3 &&
+          f.at("buf").map->at("0") == 0x1111ULL &&
+          f.at("buf").map->at("2") == 0x3333ULL, "auto count_expr array");
+    const auto& packet = *f.at("packet").map;
+    check(packet.at("a") == 0x55667788ULL, "auto struct scalar field");
+    check(packet.at("b").is_string() && packet.at("b").str == "inner", "auto struct ptr_to string");
+    const auto& nested = *packet.at("nested").map;
+    check(nested.at("x") == 0xdeadbeefULL && nested.at("y") == 0x1234ULL,
+          "auto nested struct");
+    check(f.find("opt_bad") == f.end(), "auto optional read failure omitted");
+
+    // bytes_expr array sizing and max_elements cap.
+    const std::string bytes_cfg = R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {"NtTestAuto": {"argc": 2}},
+      "hooks": [{
+        "id": "bytes", "kind": "syscall", "syscall": "NtTestAuto", "emit": "bytes",
+        "fields": [{"name": "b", "expr": "arg0", "auto": {
+          "kind": "array", "elem": {"kind": "u8"},
+          "bytes_expr": "arg1", "max_elements": 4, "max_bytes": 64
+        }}]
+      }]
+    })JSON";
+    auto bytes_program = compile_program_from_json(bytes_cfg);
+    HookRuntime bytes_rt(bytes_program);
+    TestMemory bmem;
+    bmem.map(1, 0x5000, 0x20);
+    bmem.write_bytes(1, 0x5000, {1, 2, 3, 4, 5, 6});
+    HookContext bctx = ctx;
+    bctx.memory = &bmem;
+    bctx.args = {0x5000, 6};
+    bytes_rt.invoke_syscall("NtTestAuto", bctx);
+    check(bytes_rt.errors.empty() && bytes_rt.events.size() == 1, "bytes_expr array event");
+    const auto& bval = bytes_rt.events[0].fields.at("b");
+    check(bval.is_string() && bval.str == "0x01020304",
+          "bytes_expr u8 array hex string capped by max_elements");
+
+    // User-derived length is hard-capped even when config max_bytes is larger.
+    const std::string cap_cfg = R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {"NtTestAuto": {"argc": 2}},
+      "hooks": [{
+        "id": "cap", "kind": "syscall", "syscall": "NtTestAuto", "emit": "cap",
+        "fields": [{"name": "b", "expr": "arg0", "auto": {
+          "kind": "array", "elem": {"kind": "u8"},
+          "bytes_expr": "arg1", "max_elements": 1024, "max_bytes": 65536
+        }}]
+      }]
+    })JSON";
+    auto cap_program = compile_program_from_json(cap_cfg);
+    HookRuntime cap_rt(cap_program);
+    TestMemory cmem;
+    cmem.map(1, 0x6000, 0x400);
+    std::vector<uint8_t> cbuf(0x400);
+    for (size_t i = 0; i < cbuf.size(); ++i) cbuf[i] = static_cast<uint8_t>(i);
+    cmem.write_bytes(1, 0x6000, cbuf);
+    HookContext cctx = ctx;
+    cctx.memory = &cmem;
+    cctx.args = {0x6000, 1024};
+    cap_rt.invoke_syscall("NtTestAuto", cctx);
+    check(cap_rt.errors.empty() && cap_rt.events.size() == 1, "capped bytes event");
+    const auto& cval = cap_rt.events[0].fields.at("b");
+    check(cval.is_string() && cval.str.size() == 2 + 256 * 2,
+          "user-derived array output capped at 256 bytes");
+
+    // Non-optional read failure is an error and suppresses the event.
+    const std::string bad_cfg = R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {"NtTestAuto": {"argc": 1}},
+      "hooks": [{
+        "id": "bad", "kind": "syscall", "syscall": "NtTestAuto", "emit": "bad",
+        "fields": [{"name": "v", "expr": "0xdeadbeef", "auto": {"kind": "u64", "deref": true}}]
+      }]
+    })JSON";
+    auto bad_program = compile_program_from_json(bad_cfg);
+    HookRuntime bad_rt(bad_program);
+    bad_rt.invoke_syscall("NtTestAuto", bctx);
+    auto errs = bad_rt.take_errors();
+    check(bad_rt.events.empty(), "auto read failure suppresses event");
+    check(errs.size() == 1 && errs[0].field == "v" &&
+          errs[0].status == EvalStatus::MemoryError &&
+          errs[0].read_status == ReadStatus::Unmapped &&
+          errs[0].address == 0xdeadbeef, "auto read failure error details");
+
+    // max_depth enforcement.
+    const std::string depth_cfg = R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {"NtTestAuto": {"argc": 1}},
+      "hooks": [{
+        "id": "depth", "kind": "syscall", "syscall": "NtTestAuto", "emit": "depth",
+        "fields": [{"name": "p", "expr": "arg0", "auto": {
+          "kind": "struct", "size": 4, "max_depth": 0,
+          "fields": [{"name": "x", "offset": 0, "auto": {"kind": "u32"}}]
+        }}]
+      }]
+    })JSON";
+    auto depth_program = compile_program_from_json(depth_cfg);
+    HookRuntime depth_rt(depth_program);
+    HookContext dctx = ctx;
+    dctx.memory = &bmem;
+    dctx.args = {0x5000};
+    depth_rt.invoke_syscall("NtTestAuto", dctx);
+    errs = depth_rt.take_errors();
+    check(depth_rt.events.empty() && errs.size() == 1 &&
+          errs[0].error.find("max_depth") != std::string::npos, "auto max_depth enforced");
+
+    auto expect_throw = [](const std::string& json, const char* what) {
+        bool threw = false;
+        try { (void)compile_program_from_json(json); } catch (const CompileError&) { threw = true; }
+        check(threw, what);
+    };
+    expect_throw(R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {"NtTestAuto": {"argc": 1}},
+      "hooks": [{"id": "x", "kind": "syscall", "syscall": "NtTestAuto", "emit": "x",
+                 "fields": [{"name": "v", "expr": "arg0", "auto": {"kind": "bogus"}}]}]
+    })JSON", "unknown auto kind rejected");
+    expect_throw(R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {"NtTestAuto": {"argc": 1}},
+      "hooks": [{"id": "x", "kind": "syscall", "syscall": "NtTestAuto", "emit": "x",
+                 "fields": [{"name": "v", "expr": "arg0", "auto": {"kind": "array", "count": 2}}]}]
+    })JSON", "array without elem rejected");
+    expect_throw(R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {"NtTestAuto": {"argc": 1}},
+      "hooks": [{"id": "x", "kind": "syscall", "syscall": "NtTestAuto", "emit": "x",
+                 "fields": [{"name": "v", "expr": "arg0", "auto": {"kind": "array", "elem": {"kind": "u8"}}}]}]
+    })JSON", "array without count/bytes rejected");
+    expect_throw(R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {"NtTestAuto": {"argc": 1}},
+      "hooks": [{"id": "x", "kind": "syscall", "syscall": "NtTestAuto", "emit": "x",
+                 "fields": [{"name": "v", "type": "map", "expr": "arg0", "auto": {"kind": "u32"}}]}]
+    })JSON", "auto numeric with map type rejected");
+    expect_throw(R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {"NtTestAuto": {"argc": 1}},
+      "hooks": [{"id": "x", "kind": "syscall", "syscall": "NtTestAuto", "emit": "x",
+                 "fields": [{"name": "v", "expr": "arg0", "auto": {
+                   "kind": "struct", "fields": [
+                     {"name": "f", "offset": 0, "auto": {"kind": "u32"}, "ptr_to": {"kind": "ptr"}}
+                   ]}}]}]
+    })JSON", "struct field with both auto and ptr_to rejected");
+}
+
+void test_export_hooks() {
+    const std::string cfg = R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {},
+      "hooks": [{
+        "id": "del", "kind": "usermode", "image": "kernel32.dll",
+        "export": "DeleteFileW", "process": {"image": "test.exe"},
+        "phases": ["entry"],
+        "fields": [
+          {"name": "path", "expr": "arg0", "optional": true,
+           "auto": {"kind": "utf16", "max_string": 64}}
+        ],
+        "emit": "api"
+      }]
+    })JSON";
+    auto program = compile_program_from_json(cfg);
+    check(program.hooks.at(0).export_name &&
+          *program.hooks.at(0).export_name == "DeleteFileW" &&
+          !program.hooks.at(0).rva, "export hook compiled without rva");
+    HookRuntime rt(program);
+    TestMemory mem;
+    mem.map(1, 0x7000, 0x40);
+    std::string s = "C:\\x";
+    std::vector<uint8_t> bytes;
+    for (unsigned char c : s) { bytes.push_back(c); bytes.push_back(0); }
+    bytes.push_back(0); bytes.push_back(0);
+    mem.write_bytes(1, 0x7000, bytes);
+
+    HookContext ctx;
+    ctx.pid = 1; ctx.tid = 2; ctx.process_image = "test.exe";
+    ctx.args = {0x7000};
+    ctx.address_space.pid = 1;
+    ctx.address_space.dtb = 0x1000;
+    ctx.memory = &mem;
+
+    check(!rt.usermode_requirements_symbol("DeleteFileW", "other.exe"),
+          "export requirements filtered by process image");
+    auto req = rt.usermode_requirements_symbol("DeleteFileW", "test.exe");
+    check(req && req->argc == 1, "export requirements symbol");
+    rt.invoke_usermode_export("DeleteFileW", ctx);
+    check(rt.errors.empty() && rt.events.size() == 1 &&
+          rt.events[0].event == "api" &&
+          rt.events[0].fields.at("path").is_string() &&
+          rt.events[0].fields.at("path").str == "C:\\x", "export hook auto parsed");
+
+    auto expect_throw = [](const std::string& json, const char* what) {
+        bool threw = false;
+        try { (void)compile_program_from_json(json); } catch (const CompileError&) { threw = true; }
+        check(threw, what);
+    };
+    expect_throw(R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {},
+      "hooks": [{"id": "x", "kind": "usermode", "image": "kernel32.dll",
+                 "export": "DeleteFileW", "rva": 1, "emit": "x"}]
+    })JSON", "export with rva rejected");
+    expect_throw(R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {},
+      "hooks": [{"id": "x", "kind": "usermode", "image": "kernel32.dll",
+                 "export": "DeleteFileW", "emit": "x",
+                 "retroactive": {"enabled": true, "filter": {"image": "test.exe"}}}]
+    })JSON", "export retroactive rejected");
+}
+
+void test_auto_syscall_args() {
+    const std::string cfg = R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {},
+      "hooks": [{
+        "id": "auto", "kind": "syscall", "syscall": "NtAutoTest",
+        "auto_args": true, "emit": "auto_args"
+      }]
+    })JSON";
+    auto program = compile_program_from_json(cfg);
+    check(program.hooks.at(0).auto_args, "auto_args compiled");
+    check(program.hooks.at(0).entry_phase && program.hooks.at(0).has_return,
+          "auto_args defaults to entry and return phases");
+
+    HookRuntime rt(program);
+    HookContext ctx;
+    ctx.pid = 1; ctx.tid = 2; ctx.process_image = "test.exe";
+    bool saw_entry = false;
+    bool saw_return = false;
+    ctx.auto_syscall_args = [&saw_entry, &saw_return](bool is_return) -> std::optional<FieldMap> {
+        if (is_return)
+            saw_return = true;
+        else
+            saw_entry = true;
+        FieldMap fields;
+        fields["phase"] = FieldValue::make_string(is_return ? "return" : "entry");
+        fields["value"] = FieldValue::make_uint(is_return ? 7 : 3);
+        return fields;
+    };
+    auto pending = rt.invoke_syscall("NtAutoTest", ctx);
+    check(rt.errors.empty() && rt.events.empty() && pending.size() == 1 &&
+          !saw_entry && !saw_return,
+          "auto_args return hook emits only on return");
+    ctx.ret = 0;
+    rt.complete_return(pending.at(0), ctx);
+    check(rt.errors.empty() && rt.events.size() == 1 &&
+          rt.events[0].phase == "return" &&
+          rt.events[0].fields.at("phase").is_string() &&
+          rt.events[0].fields.at("phase").str == "return" &&
+          rt.events[0].fields.at("value") == 7 && saw_return && !saw_entry,
+          "auto_args return event");
+
+    auto expect_throw = [](const std::string& json, const char* what) {
+        bool threw = false;
+        try { (void)compile_program_from_json(json); } catch (const CompileError&) { threw = true; }
+        check(threw, what);
+    };
+    expect_throw(R"JSON({
+      "version": 2, "profile": "p", "layouts": {}, "modules": {},
+      "syscalls": {},
+      "hooks": [{"id": "x", "kind": "usermode", "image": "kernel32.dll",
+                 "export": "DeleteFileW", "auto_args": true, "emit": "x"}]
+    })JSON", "auto_args rejected on usermode");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2) {
+        try {
+            (void)compile_config(argv[1]);
+            std::cout << "HOOKDSL_CONFIG_OK\n";
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << "HOOKDSL_CONFIG_FAILED: " << e.what() << "\n";
+            return 1;
+        }
+    }
     try {
         test_expr();
         test_invalid_config();
@@ -553,6 +914,9 @@ int main() {
         test_typed_fields_and_arg_metadata();
         test_expr_extensions();
         test_retroactive_config();
+        test_auto_parsing();
+        test_export_hooks();
+        test_auto_syscall_args();
         std::cout << "HOOKDSL_CHECK_OK\n";
         return 0;
     } catch (const std::exception& e) {

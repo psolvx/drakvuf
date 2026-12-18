@@ -2,6 +2,7 @@ incdir = include_directories('..', '../..')
 
 libhookdsl = static_library('hookdsl',
     'expr.cpp',
+    'auto.cpp',
     'config_loader.cpp',
     'runtime.cpp',
     include_directories : incdir,

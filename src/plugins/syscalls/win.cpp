@@ -115,6 +115,7 @@
 #include <libinjector/libinjector.h>
 
 #include "win.h"
+#include "parsers_win.hpp"
 
 using namespace syscalls_ns;
 
@@ -232,7 +233,8 @@ static event_response_t ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 
     if (wr->sc)
         info->trap->name = wr->sc->name;
-    s->print_sysret(drakvuf, info, wr->num, exit_status_str);
+    if (!wr->dsl_only)
+        s->print_sysret(drakvuf, info, wr->num, exit_status_str);
 
     if (s->hookdsl_runtime && wr && !wr->dsl_pending.empty())
     {
@@ -240,9 +242,26 @@ static event_response_t ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
             drakvuf, info, s->hookdsl_memory.get(), 0,
             info && info->regs ? std::optional<uint64_t>(info->regs->rax) : std::nullopt,
             true);
+        if (wr->sc)
+        {
+            const uint64_t retval = info && info->regs ? static_cast<uint64_t>(info->regs->rax) : 0;
+            auto sc = wr->sc;
+            auto saved_args = wr->args;
+            auto memory = s->hookdsl_memory.get();
+            hctx.auto_syscall_args = [drakvuf, info, sc, saved_args = std::move(saved_args),
+                                      retval, memory](bool is_return) -> std::optional<hookdsl::FieldMap>
+            {
+                if (!is_return)
+                    return std::nullopt;
+                return syscalls_ns::parse_win_syscall_args(
+                    drakvuf, info, sc, saved_args, true,
+                    static_cast<int32_t>(retval) >= 0, memory);
+            };
+        }
         for (auto& pending : wr->dsl_pending)
             s->hookdsl_runtime->complete_return(pending, hctx);
-        emit_hookdsl_events(s->m_output_format, drakvuf, info, *s->hookdsl_runtime);
+        emit_hookdsl_syscall_return_events(s->m_output_format, drakvuf, info,
+            *s->hookdsl_runtime, wr->num, exit_status_str);
         emit_hookdsl_errors(s->m_output_format, drakvuf, info, *s->hookdsl_runtime);
         wr->dsl_pending.clear();
     }
@@ -452,8 +471,11 @@ static event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 
     auto args = extract_args(drakvuf, info, s->register_size, num_args);
 
+    // HookDSL replaces legacy syscall output for syscalls referenced by the DSL config.
+    const bool dsl_handled = s->hookdsl_runtime && sc &&
+        s->hookdsl_runtime->has_syscall(sc->name);
     std::vector<hookdsl::PendingInvocation> dsl_pending;
-    if (s->hookdsl_runtime && sc && s->hookdsl_runtime->has_syscall(sc->name))
+    if (dsl_handled)
     {
         if (info->trap)
             info->trap->name = sc->name;
@@ -464,16 +486,53 @@ static event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
             auto hctx = make_hookdsl_context_with_args(
                 drakvuf, info, s->hookdsl_memory.get(), args,
                 std::nullopt, requirements->uses_teb);
+            auto memory = s->hookdsl_memory.get();
+            auto dsl_args = args;
+            hctx.auto_syscall_args = [drakvuf, info, sc, dsl_args = std::move(dsl_args),
+                                      memory](bool is_return) -> std::optional<hookdsl::FieldMap>
+            {
+                if (is_return)
+                    return std::nullopt;
+                return syscalls_ns::parse_win_syscall_args(
+                    drakvuf, info, sc, dsl_args, false, false, memory);
+            };
             dsl_pending = s->hookdsl_runtime->invoke_syscall(sc->name, hctx);
-            emit_hookdsl_events(s->m_output_format, drakvuf, info, *s->hookdsl_runtime);
-            emit_hookdsl_errors(s->m_output_format, drakvuf, info, *s->hookdsl_runtime);
         }
     }
 
     auto [mode, module, parent_module] = get_syscall_retinfo(drakvuf, info, s);
-    s->print_syscall(drakvuf, info, w->num, w->type, sc, std::move(args), mode, std::move(module), std::move(parent_module));
+    std::vector<uint64_t> saved_args = args;
+    if (dsl_handled)
+    {
+        hookdsl_syscall_entry_meta meta;
+        meta.module = w->type;
+        meta.nr = w->num;
+        meta.nargs = args.size();
+        meta.previous_mode = mode == MAXIMUM_MODE ? nullptr
+            : (mode == USER_MODE ? "User" : "Kernel");
+        meta.from_module = std::move(module);
+        meta.from_parent_module = std::move(parent_module);
+        emit_hookdsl_syscall_entry_events(s->m_output_format, drakvuf, info,
+            *s->hookdsl_runtime, meta);
+        emit_hookdsl_errors(s->m_output_format, drakvuf, info, *s->hookdsl_runtime);
+    }
+    else
+    {
+        s->print_syscall(drakvuf, info, w->num, w->type, sc, std::move(args), mode,
+            std::move(module), std::move(parent_module));
+    }
 
-    if (s->disable_sysret || s->is_stopping())
+    if (s->is_stopping())
+        return VMI_EVENT_RESPONSE_NONE;
+
+    // When HookDSL owns a syscall's output, only create a return trap if a DSL
+    // return-phase hook needs it. Unconfigured syscalls keep legacy sysret behavior.
+    if (dsl_handled)
+    {
+        if (dsl_pending.empty())
+            return VMI_EVENT_RESPONSE_NONE;
+    }
+    else if (s->disable_sysret)
         return VMI_EVENT_RESPONSE_NONE;
 
     addr_t ret_addr = drakvuf_get_function_return_address(drakvuf, info);
@@ -519,7 +578,9 @@ static event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     wr->num = w->num;
     wr->type = w->type;
     wr->sc = w->sc;
+    wr->args = std::move(saved_args);
     wr->dsl_pending = std::move(dsl_pending);
+    wr->dsl_only = dsl_handled;
 
     return VMI_EVENT_RESPONSE_NONE;
 }
@@ -662,6 +723,16 @@ win_syscalls::win_syscalls(drakvuf_t drakvuf, const syscalls_config* config, out
                 hookdsl::compile_config(config->hookdsl_config));
             this->hookdsl_runtime = std::make_unique<hookdsl::HookRuntime>(*this->hookdsl_program);
             this->hookdsl_memory = std::make_unique<DrakvufMemoryReader>(drakvuf);
+            for (const auto& hook : this->hookdsl_program->hooks)
+            {
+                if (hook.kind == hookdsl::HookKind::Syscall && hook.auto_args &&
+                    (!hook.syscall || !syscalls_ns::find_win_syscall(*hook.syscall)))
+                {
+                    fprintf(stderr, "[SYSCALLS] Unknown Windows syscall '%s' for hook '%s'\n",
+                            hook.syscall ? hook.syscall->c_str() : "<null>", hook.id.c_str());
+                    throw -1;
+                }
+            }
         }
         catch (const std::exception& e)
         {
