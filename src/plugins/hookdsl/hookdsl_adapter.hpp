@@ -33,6 +33,19 @@ struct hookdsl_context_builder
     hookdsl::HookContext build() const;
 };
 
+struct hookdsl_retroactive_target
+{
+    const hookdsl::HookSpec* hook = nullptr;
+    addr_t eprocess = 0;
+    vmi_pid_t pid = 0;
+    std::string image;
+    uint64_t rva = 0;
+};
+
+std::vector<hookdsl_retroactive_target> collect_hookdsl_retroactive_targets(
+    drakvuf_t drakvuf,
+    const hookdsl::HookProgram& program);
+
 std::string hookdsl_process_image(const drakvuf_trap_info_t* info);
 
 hookdsl::HookContext make_hookdsl_context(drakvuf_t drakvuf,
@@ -52,9 +65,11 @@ hookdsl::HookContext make_hookdsl_context_with_args(drakvuf_t drakvuf,
 void emit_hookdsl_events(output_format_t format,
                          drakvuf_t drakvuf,
                          drakvuf_trap_info_t* info,
-                         hookdsl::HookRuntime& runtime);
+                         hookdsl::HookRuntime& runtime,
+                         const char* plugin_name = "hookdsl");
 
 void emit_hookdsl_errors(output_format_t format,
                          drakvuf_t drakvuf,
                          drakvuf_trap_info_t* info,
-                         hookdsl::HookRuntime& runtime);
+                         hookdsl::HookRuntime& runtime,
+                         const char* plugin_name = "hookdsl");

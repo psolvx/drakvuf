@@ -437,7 +437,8 @@ int drakvuf_plugins::start(const drakvuf_plugin_t plugin_id,
                     apimon_config config =
                     {
                         .dll_hooks_list = options->dll_hooks_list,
-                        .print_no_addr = options->userhook_no_addr
+                        .print_no_addr = options->userhook_no_addr,
+                        .hookdsl_config = options->hookdsl_config
                     };
                     this->plugins[plugin_id] = std::make_unique<apimon>(this->drakvuf, &config, this->output);
                     break;

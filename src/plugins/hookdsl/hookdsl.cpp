@@ -111,113 +111,6 @@ fmt::Subkey format_fields(const hookdsl::FieldMap& fields)
     return fmt::Skey(field_pairs(fields));
 }
 
-std::string lower_ascii(std::string s)
-{
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
-}
-
-std::string basename_lower(const char* path)
-{
-    if (!path)
-        return {};
-    std::string s(path);
-    auto pos = s.find_last_of("\\/");
-    if (pos != std::string::npos)
-        s.erase(0, pos + 1);
-    return lower_ascii(std::move(s));
-}
-
-struct retro_process
-{
-    addr_t eprocess = 0;
-    vmi_pid_t pid = 0;
-    vmi_pid_t ppid = 0;
-    std::string image;
-    uint32_t bitness = 0;
-};
-
-struct retro_module
-{
-    addr_t base = 0;
-    uint64_t size = 0;
-};
-
-void enumerate_process_visitor(drakvuf_t drakvuf, addr_t eprocess, void* visitor_ctx)
-{
-    auto* out = static_cast<std::vector<retro_process>*>(visitor_ctx);
-    if (!out)
-        return;
-
-    proc_data_t data{};
-    if (!drakvuf_get_process_data(drakvuf, eprocess, &data))
-        return;
-
-    retro_process p;
-    p.eprocess = eprocess;
-    p.pid = data.pid;
-    p.ppid = data.ppid;
-    p.image = basename_lower(data.name);
-    p.bitness = static_cast<uint32_t>(data.bitness);
-    g_free(const_cast<char*>(data.name));
-    out->push_back(std::move(p));
-}
-
-struct module_enum_ctx
-{
-    std::unordered_map<addr_t, retro_module>* out = nullptr;
-};
-
-bool enumerate_module_visitor(drakvuf_t drakvuf, const module_info_t* module_info, void* visitor_ctx)
-{
-    (void)drakvuf;
-    auto* ctx = static_cast<module_enum_ctx*>(visitor_ctx);
-    if (!ctx || !ctx->out || !module_info)
-        return false;
-
-    retro_module mod;
-    mod.base = module_info->base_addr;
-    mod.size = module_info->size;
-    (*ctx->out)[module_info->eprocess_addr] = mod;
-    return false;
-}
-
-bool matches_basic_retroactive_filter(const hookdsl::RetroactiveFilter& filter,
-                                      const retro_process& process)
-{
-    if (filter.image && process.image != *filter.image)
-        return false;
-    if (filter.pid && static_cast<uint32_t>(process.pid) != *filter.pid)
-        return false;
-    if (filter.ppid && static_cast<uint32_t>(process.ppid) != *filter.ppid)
-        return false;
-    if (filter.bitness && process.bitness != *filter.bitness)
-        return false;
-    return true;
-}
-
-bool matches_commandline_filter(drakvuf_t drakvuf,
-                                const hookdsl::RetroactiveFilter& filter,
-                                const retro_process& process)
-{
-    if (filter.commandline_contains.empty())
-        return true;
-
-    char* cmdline = drakvuf_get_process_commandline_by_pid(drakvuf, process.eprocess, process.pid);
-    if (!cmdline)
-        return false;
-
-    const std::string lower_cmdline = lower_ascii(cmdline);
-    g_free(cmdline);
-    for (const auto& needle : filter.commandline_contains)
-    {
-        if (lower_cmdline.find(needle) == std::string::npos)
-            return false;
-    }
-    return true;
-}
-
 event_response_t running_hook_entry_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
 {
     if (!info || !info->trap)
@@ -337,89 +230,20 @@ void hookdsl_plugin::install_retroactive_hooks(drakvuf_t drakvuf)
     if (!program_)
         return;
 
-    std::vector<retro_process> processes;
-    drakvuf_enumerate_processes(drakvuf, enumerate_process_visitor, &processes);
-
-    std::unordered_set<std::string> needed_modules;
-    for (const auto& hook : program_->hooks)
+    auto targets = collect_hookdsl_retroactive_targets(drakvuf, *program_);
+    for (const auto& target : targets)
     {
-        if (hook.kind != hookdsl::HookKind::Usermode || !hook.retroactive.enabled || !hook.image)
-            continue;
-        needed_modules.insert(*hook.image);
-        for (const auto& mod : hook.retroactive.filter.has_modules)
-            needed_modules.insert(mod);
-    }
+        auto extra = std::make_unique<running_hook_extra>();
+        extra->plugin = this;
+        extra->target_name = target.hook->id;
+        auto* raw_extra = extra.get();
+        running_hook_extras_.push_back(std::move(extra));
 
-    std::unordered_map<std::string, std::unordered_map<addr_t, retro_module>> module_index;
-    for (const auto& module_name : needed_modules)
-    {
-        module_enum_ctx ctx;
-        ctx.out = &module_index[module_name];
-        drakvuf_enumerate_processes_with_module(drakvuf, module_name.c_str(),
-                                                enumerate_module_visitor, &ctx);
-    }
-
-    for (const auto& hook : program_->hooks)
-    {
-        if (hook.kind != hookdsl::HookKind::Usermode || !hook.retroactive.enabled ||
-            !hook.image || !hook.rva)
-        {
-            continue;
-        }
-
-        const auto& filter = hook.retroactive.filter;
-        for (const auto& process : processes)
-        {
-            if (!matches_basic_retroactive_filter(filter, process))
-                continue;
-
-            bool modules_ok = true;
-            auto check_module = [&](const std::string& module_name) -> bool
-            {
-                auto mit = module_index.find(module_name);
-                if (mit == module_index.end())
-                    return false;
-                auto eit = mit->second.find(process.eprocess);
-                if (eit == mit->second.end())
-                    return false;
-                if (eit->second.size != 0 && *hook.rva >= eit->second.size)
-                    return false;
-                return true;
-            };
-
-            if (!check_module(*hook.image))
-                continue;
-            for (const auto& required_module : filter.has_modules)
-            {
-                if (!check_module(required_module))
-                {
-                    modules_ok = false;
-                    break;
-                }
-            }
-            if (!modules_ok)
-                continue;
-
-            if (!matches_commandline_filter(drakvuf, filter, process))
-                continue;
-
-            std::string key = std::to_string(process.eprocess) + ":" +
-                *hook.image + ":" + std::to_string(*hook.rva);
-            if (!requested_retroactive_targets_.insert(std::move(key)).second)
-                continue;
-
-            auto extra = std::make_unique<running_hook_extra>();
-            extra->plugin = this;
-            extra->target_name = hook.id;
-            auto* raw_extra = extra.get();
-            running_hook_extras_.push_back(std::move(extra));
-
-            PRINT_DEBUG("[HOOKDSL] retroactive hook %s on %s pid %d\n",
-                        hook.id.c_str(), hook.image->c_str(), static_cast<int>(process.pid));
-            drakvuf_request_userhook_on_running_process_rva(
-                drakvuf, process.eprocess, *hook.image, *hook.rva,
-                running_hook_entry_cb, raw_extra);
-        }
+        PRINT_DEBUG("[HOOKDSL] retroactive hook %s on %s pid %d\n",
+                    target.hook->id.c_str(), target.image.c_str(), static_cast<int>(target.pid));
+        drakvuf_request_userhook_on_running_process_rva(
+            drakvuf, target.eprocess, target.image, target.rva,
+            running_hook_entry_cb, raw_extra);
     }
 }
 

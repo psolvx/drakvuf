@@ -174,7 +174,7 @@ struct plugins_options
     bool memdump_disable_set_thread;    // PLUGIN_MEMDUMP
     bool memdump_disable_shellcode_detect; // PLUGIN_MEMDUMP
     const char* dll_hooks_list;         // PLUGIN_MEMDUMP, PLUGIN_APIMON
-    const char* hookdsl_config;          // PLUGIN_HOOKDSL
+    const char* hookdsl_config;          // PLUGIN_HOOKDSL, PLUGIN_SYSCALLS, PLUGIN_APIMON
     bool userhook_no_addr;              // PLUGIN_MEMDUMP, PLUGIN_APIMON
     bool userhook_injection_mode;       // PLUGIN_MEMDUMP, PLUGIN_APIMON, PLUGIN_RPCMON
     std::vector<std::string> userhook_target_processes; // PLUGIN_MEMDUMP, PLUGIN_APIMON, PLUGIN_RPCMON

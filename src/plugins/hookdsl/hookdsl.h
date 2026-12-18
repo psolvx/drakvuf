@@ -66,7 +66,6 @@ private:
 
     wanted_hooks_t wanted_hooks_;
     std::unordered_set<std::string> requested_usermode_targets_;
-    std::unordered_set<std::string> requested_retroactive_targets_;
     std::vector<std::unique_ptr<running_hook_extra>> running_hook_extras_;
     std::unordered_map<std::string, usermode_target> usermode_targets_;
     std::unordered_map<std::string, size_t> syscall_argc_;

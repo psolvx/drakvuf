@@ -367,9 +367,9 @@ static void print_usage()
         "\t --userhook-target-process <process name>\n"
         "\t                           Only hook the processes with this name and their descendants (can be repeated multiple times)\n"
 #endif
-#if defined(ENABLE_PLUGIN_HOOKDSL) || defined(ENABLE_PLUGIN_SYSCALLS)
+#if defined(ENABLE_PLUGIN_HOOKDSL) || defined(ENABLE_PLUGIN_SYSCALLS) || defined(ENABLE_PLUGIN_APIMON)
         "\t --hookdsl-config <file>\n"
-        "\t                           Hook DSL configuration file for the hookdsl plugin or syscalls syscall hooks\n"
+        "\t                           Hook DSL configuration file for hookdsl, syscalls, or apimon hooks\n"
 #endif
 #if defined(ENABLE_PLUGIN_PROCDUMP) || defined(ENABLE_PLUGIN_PROCDUMP2)
         "\t --procdump-timeout <timeout>\n"
@@ -950,7 +950,7 @@ static int run(int argc, char** argv)
                 options.combase_profile = optarg;
                 break;
 #endif
-#if defined(ENABLE_PLUGIN_HOOKDSL) || defined(ENABLE_PLUGIN_SYSCALLS)
+#if defined(ENABLE_PLUGIN_HOOKDSL) || defined(ENABLE_PLUGIN_SYSCALLS) || defined(ENABLE_PLUGIN_APIMON)
             case opt_hookdsl_config:
                 options.hookdsl_config = optarg;
                 break;

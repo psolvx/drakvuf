@@ -1,7 +1,10 @@
 #include "hookdsl_adapter.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -55,7 +58,215 @@ fmt::Subkey format_hookdsl_fields(const hookdsl::FieldMap& fields)
     return fmt::Skey(hookdsl_field_pairs(fields));
 }
 
+std::string lower_ascii(std::string s)
+{
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+std::string basename_lower(const char* path)
+{
+    if (!path)
+        return {};
+    std::string s(path);
+    auto pos = s.find_last_of("\\/");
+    if (pos != std::string::npos)
+        s.erase(0, pos + 1);
+    return lower_ascii(std::move(s));
+}
+
+struct retro_process
+{
+    addr_t eprocess = 0;
+    vmi_pid_t pid = 0;
+    vmi_pid_t ppid = 0;
+    std::string image;
+    uint32_t bitness = 0;
+};
+
+struct retro_module
+{
+    addr_t base = 0;
+    uint64_t size = 0;
+};
+
+void enumerate_process_visitor(drakvuf_t drakvuf, addr_t eprocess, void* visitor_ctx)
+{
+    auto* out = static_cast<std::vector<retro_process>*>(visitor_ctx);
+    if (!out)
+        return;
+
+    proc_data_t data{};
+    if (!drakvuf_get_process_data(drakvuf, eprocess, &data))
+        return;
+
+    retro_process p;
+    p.eprocess = eprocess;
+    p.pid = data.pid;
+    p.ppid = data.ppid;
+    p.image = basename_lower(data.name);
+    p.bitness = static_cast<uint32_t>(data.bitness);
+    g_free(const_cast<char*>(data.name));
+    out->push_back(std::move(p));
+}
+
+struct module_enum_ctx
+{
+    std::unordered_map<addr_t, retro_module>* out = nullptr;
+};
+
+bool enumerate_module_visitor(drakvuf_t drakvuf, const module_info_t* module_info, void* visitor_ctx)
+{
+    (void)drakvuf;
+    auto* ctx = static_cast<module_enum_ctx*>(visitor_ctx);
+    if (!ctx || !ctx->out || !module_info)
+        return false;
+
+    retro_module mod;
+    mod.base = module_info->base_addr;
+    mod.size = module_info->size;
+    (*ctx->out)[module_info->eprocess_addr] = mod;
+    return false;
+}
+
+bool matches_basic_retroactive_filter(const hookdsl::RetroactiveFilter& filter,
+                                      const retro_process& process)
+{
+    if (filter.image && process.image != *filter.image)
+        return false;
+    if (filter.pid && static_cast<uint32_t>(process.pid) != *filter.pid)
+        return false;
+    if (filter.ppid && static_cast<uint32_t>(process.ppid) != *filter.ppid)
+        return false;
+    if (filter.bitness && process.bitness != *filter.bitness)
+        return false;
+    return true;
+}
+
+bool matches_commandline_filter(drakvuf_t drakvuf,
+                                const hookdsl::RetroactiveFilter& filter,
+                                const retro_process& process)
+{
+    if (filter.commandline_contains.empty())
+        return true;
+
+    char* cmdline = drakvuf_get_process_commandline_by_pid(drakvuf, process.eprocess, process.pid);
+    if (!cmdline)
+        return false;
+
+    const std::string lower_cmdline = lower_ascii(cmdline);
+    g_free(cmdline);
+    for (const auto& needle : filter.commandline_contains)
+    {
+        if (lower_cmdline.find(needle) == std::string::npos)
+            return false;
+    }
+    return true;
+}
+
 } // namespace
+
+std::vector<hookdsl_retroactive_target> collect_hookdsl_retroactive_targets(
+    drakvuf_t drakvuf,
+    const hookdsl::HookProgram& program)
+{
+    std::vector<hookdsl_retroactive_target> out;
+
+    bool has_retroactive = false;
+    for (const auto& hook : program.hooks)
+    {
+        if (hook.kind == hookdsl::HookKind::Usermode && hook.retroactive.enabled)
+        {
+            has_retroactive = true;
+            break;
+        }
+    }
+    if (!has_retroactive)
+        return out;
+
+    std::vector<retro_process> processes;
+    drakvuf_enumerate_processes(drakvuf, enumerate_process_visitor, &processes);
+
+    std::unordered_set<std::string> needed_modules;
+    for (const auto& hook : program.hooks)
+    {
+        if (hook.kind != hookdsl::HookKind::Usermode || !hook.retroactive.enabled || !hook.image)
+            continue;
+        needed_modules.insert(*hook.image);
+        for (const auto& mod : hook.retroactive.filter.has_modules)
+            needed_modules.insert(mod);
+    }
+
+    std::unordered_map<std::string, std::unordered_map<addr_t, retro_module>> module_index;
+    for (const auto& module_name : needed_modules)
+    {
+        module_enum_ctx ctx;
+        ctx.out = &module_index[module_name];
+        drakvuf_enumerate_processes_with_module(drakvuf, module_name.c_str(),
+                                                enumerate_module_visitor, &ctx);
+    }
+
+    std::unordered_set<std::string> seen;
+    for (const auto& hook : program.hooks)
+    {
+        if (hook.kind != hookdsl::HookKind::Usermode || !hook.retroactive.enabled ||
+            !hook.image || !hook.rva)
+        {
+            continue;
+        }
+
+        const auto& filter = hook.retroactive.filter;
+        for (const auto& process : processes)
+        {
+            if (!matches_basic_retroactive_filter(filter, process))
+                continue;
+
+            auto module_ok = [&](const std::string& module_name) -> bool
+            {
+                auto mit = module_index.find(module_name);
+                if (mit == module_index.end())
+                    return false;
+                auto eit = mit->second.find(process.eprocess);
+                if (eit == mit->second.end())
+                    return false;
+                if (eit->second.size != 0 && *hook.rva >= eit->second.size)
+                    return false;
+                return true;
+            };
+
+            if (!module_ok(*hook.image))
+                continue;
+
+            bool modules_ok = true;
+            for (const auto& required_module : filter.has_modules)
+            {
+                if (!module_ok(required_module))
+                {
+                    modules_ok = false;
+                    break;
+                }
+            }
+            if (!modules_ok || !matches_commandline_filter(drakvuf, filter, process))
+                continue;
+
+            std::string key = std::to_string(process.eprocess) + ":" +
+                *hook.image + ":" + std::to_string(*hook.rva);
+            if (!seen.insert(std::move(key)).second)
+                continue;
+
+            hookdsl_retroactive_target target;
+            target.hook = &hook;
+            target.eprocess = process.eprocess;
+            target.pid = process.pid;
+            target.image = *hook.image;
+            target.rva = *hook.rva;
+            out.push_back(std::move(target));
+        }
+    }
+
+    return out;
+}
 
 hookdsl::ReadResult DrakvufMemoryReader::read(const hookdsl::AddressSpace& as,
                                              uint64_t addr,
@@ -292,13 +503,14 @@ hookdsl::HookContext make_hookdsl_context_with_args(drakvuf_t drakvuf,
 void emit_hookdsl_events(output_format_t format,
                          drakvuf_t drakvuf,
                          drakvuf_trap_info_t* info,
-                         hookdsl::HookRuntime& runtime)
+                         hookdsl::HookRuntime& runtime,
+                         const char* plugin_name)
 {
     for (auto& ev : runtime.take_events())
     {
         if (ev.arg_replacements.empty())
         {
-            fmt::print(format, "hookdsl", drakvuf, info,
+            fmt::print(format, plugin_name, drakvuf, info,
                 keyval("Event", fmt::Qstr(ev.event)),
                 keyval("Hook", fmt::Qstr(ev.hook)),
                 keyval("EventPID", fmt::Nval(ev.pid)),
@@ -309,7 +521,7 @@ void emit_hookdsl_events(output_format_t format,
         }
         else
         {
-            fmt::print(format, "hookdsl", drakvuf, info,
+            fmt::print(format, plugin_name, drakvuf, info,
                 keyval("Event", fmt::Qstr(ev.event)),
                 keyval("Hook", fmt::Qstr(ev.hook)),
                 keyval("EventPID", fmt::Nval(ev.pid)),
@@ -325,11 +537,12 @@ void emit_hookdsl_events(output_format_t format,
 void emit_hookdsl_errors(output_format_t format,
                          drakvuf_t drakvuf,
                          drakvuf_trap_info_t* info,
-                         hookdsl::HookRuntime& runtime)
+                         hookdsl::HookRuntime& runtime,
+                         const char* plugin_name)
 {
     for (const auto& err : runtime.take_errors())
     {
-        fmt::print(format, "hookdsl", drakvuf, info,
+        fmt::print(format, plugin_name, drakvuf, info,
             keyval("Event", fmt::Qstr("hookdsl_error")),
             keyval("Hook", fmt::Qstr(err.hook)),
             keyval("Field", fmt::Qstr(err.field)),

@@ -8,7 +8,7 @@ plugin_sources = [
     'output_format/ostream.cpp'
 ]
 
-if get_option('plugin-syscalls') or get_option('plugin-hookdsl')
+if get_option('plugin-syscalls') or get_option('plugin-apimon') or get_option('plugin-hookdsl')
     plugin_sources += 'hookdsl/hookdsl_adapter.cpp'
 endif
 

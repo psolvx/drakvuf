@@ -109,16 +109,19 @@
 #include <map>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <optional>
 
 #include <glib.h>
 #include <libusermode/userhook.hpp>
 #include "plugins/plugins_ex.h"
+#include "plugins/hookdsl/hookdsl_adapter.hpp"
 
 struct apimon_config
 {
     const char* dll_hooks_list;
     const bool print_no_addr;
+    const char* hookdsl_config;
 };
 
 struct apimon_module
@@ -132,7 +135,21 @@ class apimon: public pluginex
 {
 public:
     wanted_hooks_t wanted_hooks;
+    wanted_hooks_t dsl_wanted_hooks;
     std::unordered_map<vmi_pid_t, std::vector<apimon_module>> procs;
+
+    struct dsl_usermode_target
+    {
+        std::string image;
+        uint64_t rva = 0;
+        size_t argc = 0;
+    };
+
+    struct dsl_running_hook_extra
+    {
+        apimon* plugin = nullptr;
+        std::string target_name;
+    };
 
     apimon(drakvuf_t drakvuf, const apimon_config* config, output_format_t output);
     ~apimon();
@@ -145,7 +162,36 @@ public:
 
     void usermode_print(drakvuf_trap_info*, std::vector<uint64_t>&, hook_target_entry_t*);
 
+    event_response_t dsl_usermode_entry_impl(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
+                                             const std::string& target_name);
+    event_response_t dsl_running_entry_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    event_response_t dsl_return_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    void dsl_attach_pending(drakvuf_t drakvuf, drakvuf_trap_info_t* info,
+                            std::vector<hookdsl::PendingInvocation> pending);
+    void dsl_emit_events(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    void dsl_emit_errors(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
+    void dsl_wanted_hooks_for_dll(
+        const std::string& dll_name,
+        const std::function<void(const plugin_target_config_entry_t&)>& visitor) const;
+    bool dsl_request_usermode_hook_once(drakvuf_t drakvuf,
+                                        const dll_view_t* dll,
+                                        const plugin_target_config_entry_t& entry);
+    void dsl_install_retroactive_hooks(drakvuf_t drakvuf);
+    bool has_dsl_usermode() const { return !dsl_wanted_hooks.empty(); }
+
     std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> ret_hooks;
+
+private:
+    std::unique_ptr<hookdsl::HookProgram> dsl_program_;
+    std::unique_ptr<hookdsl::HookRuntime> dsl_runtime_;
+    std::unique_ptr<DrakvufMemoryReader> dsl_memory_;
+
+    std::unordered_map<std::string, dsl_usermode_target> dsl_usermode_targets_;
+    std::unordered_set<std::string> requested_dsl_targets_;
+    std::vector<std::unique_ptr<dsl_running_hook_extra>> dsl_running_hook_extras_;
+    std::unordered_map<uint64_t, std::unique_ptr<libhook::ReturnHook>> dsl_ret_hooks_;
+    uint64_t dsl_next_hook_uid_ = 1;
+    bool dsl_usermode_registered_ = false;
 };
 
 #endif
