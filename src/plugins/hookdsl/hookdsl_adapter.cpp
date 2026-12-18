@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include <libvmi/libvmi.h>
 
 #include "plugins/helpers/vmi_lock_guard.h"
+#include "plugins/output_format.h"
 
 namespace {
 
@@ -22,6 +24,35 @@ std::string basename_of(const char* name)
     if (pos != std::string::npos)
         out.erase(0, pos + 1);
     return out;
+}
+
+std::vector<std::pair<std::string, fmt::Aarg>> hookdsl_field_pairs(const hookdsl::FieldMap& fields);
+
+fmt::Aarg hookdsl_field_arg(const hookdsl::FieldValue& value)
+{
+    if (value.is_string())
+        return fmt::Aarg(fmt::Estr<std::string>(value.str));
+    if (value.is_map())
+    {
+        const auto pairs = value.map ? hookdsl_field_pairs(*value.map)
+                                     : std::vector<std::pair<std::string, fmt::Aarg>>{};
+        return fmt::Aarg(fmt::Skey(pairs));
+    }
+    return fmt::Aarg(fmt::Nval<unsigned long>(static_cast<unsigned long>(value.u64)));
+}
+
+std::vector<std::pair<std::string, fmt::Aarg>> hookdsl_field_pairs(const hookdsl::FieldMap& fields)
+{
+    std::vector<std::pair<std::string, fmt::Aarg>> out;
+    out.reserve(fields.size());
+    for (const auto& [key, value] : fields)
+        out.emplace_back(key, hookdsl_field_arg(value));
+    return out;
+}
+
+fmt::Subkey format_hookdsl_fields(const hookdsl::FieldMap& fields)
+{
+    return fmt::Skey(hookdsl_field_pairs(fields));
 }
 
 } // namespace
@@ -117,8 +148,12 @@ hookdsl::HookContext hookdsl_context_builder::build() const
 
     const bool is32 = drakvuf_process_is32bit(drakvuf, info);
     ctx.ptr_size = is32 ? 4 : 8;
-    ctx.args.reserve(argc);
-    if (!is32 && info->regs && argc > 0)
+    if (pre_args)
+    {
+        const size_t count = argc > 0 ? std::min(pre_args->size(), argc) : pre_args->size();
+        ctx.args.assign(pre_args->begin(), pre_args->begin() + static_cast<ptrdiff_t>(count));
+    }
+    else if (!is32 && info->regs && argc > 0)
     {
         if (argc >= 1) ctx.args.push_back(static_cast<uint64_t>(info->regs->rcx));
         if (argc >= 2) ctx.args.push_back(static_cast<uint64_t>(info->regs->rdx));
@@ -240,4 +275,67 @@ hookdsl::HookContext make_hookdsl_context(drakvuf_t drakvuf,
 {
     hookdsl_context_builder builder{drakvuf, info, memory, argc, ret, need_teb};
     return builder.build();
+}
+
+hookdsl::HookContext make_hookdsl_context_with_args(drakvuf_t drakvuf,
+                                                    drakvuf_trap_info_t* info,
+                                                    const hookdsl::MemoryReader* memory,
+                                                    const std::vector<uint64_t>& args,
+                                                    std::optional<uint64_t> ret,
+                                                    bool need_teb)
+{
+    hookdsl_context_builder builder{drakvuf, info, memory, args.size(), ret, need_teb};
+    builder.pre_args = &args;
+    return builder.build();
+}
+
+void emit_hookdsl_events(output_format_t format,
+                         drakvuf_t drakvuf,
+                         drakvuf_trap_info_t* info,
+                         hookdsl::HookRuntime& runtime)
+{
+    for (auto& ev : runtime.take_events())
+    {
+        if (ev.arg_replacements.empty())
+        {
+            fmt::print(format, "hookdsl", drakvuf, info,
+                keyval("Event", fmt::Qstr(ev.event)),
+                keyval("Hook", fmt::Qstr(ev.hook)),
+                keyval("EventPID", fmt::Nval(ev.pid)),
+                keyval("EventTID", fmt::Nval(ev.tid)),
+                keyval("EventProcess", fmt::Qstr(ev.process)),
+                keyval("Phase", fmt::Qstr(ev.phase)),
+                keyval("Fields", format_hookdsl_fields(ev.fields)));
+        }
+        else
+        {
+            fmt::print(format, "hookdsl", drakvuf, info,
+                keyval("Event", fmt::Qstr(ev.event)),
+                keyval("Hook", fmt::Qstr(ev.hook)),
+                keyval("EventPID", fmt::Nval(ev.pid)),
+                keyval("EventTID", fmt::Nval(ev.tid)),
+                keyval("EventProcess", fmt::Qstr(ev.process)),
+                keyval("Phase", fmt::Qstr(ev.phase)),
+                keyval("Fields", format_hookdsl_fields(ev.fields)),
+                keyval("ReplacedArgs", format_hookdsl_fields(ev.arg_replacements)));
+        }
+    }
+}
+
+void emit_hookdsl_errors(output_format_t format,
+                         drakvuf_t drakvuf,
+                         drakvuf_trap_info_t* info,
+                         hookdsl::HookRuntime& runtime)
+{
+    for (const auto& err : runtime.take_errors())
+    {
+        fmt::print(format, "hookdsl", drakvuf, info,
+            keyval("Event", fmt::Qstr("hookdsl_error")),
+            keyval("Hook", fmt::Qstr(err.hook)),
+            keyval("Field", fmt::Qstr(err.field)),
+            keyval("Status", fmt::Qstr(hookdsl::eval_status_name(err.status))),
+            keyval("ReadStatus", fmt::Qstr(hookdsl::read_status_name(err.read_status))),
+            keyval("Address", fmt::Xval(err.address)),
+            keyval("Error", fmt::Qstr(err.error)));
+    }
 }

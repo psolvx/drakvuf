@@ -95,6 +95,10 @@ std::optional<uint64_t> HookRuntime::resolve_usermode_symbol(const std::string& 
     return sit->second;
 }
 
+bool HookRuntime::has_syscall(const std::string& syscall) const {
+    return by_syscall_.find(syscall) != by_syscall_.end();
+}
+
 std::optional<HookRequirements> HookRuntime::syscall_requirements(
     const std::string& syscall, const std::string& process_image) const {
     auto it = by_syscall_.find(syscall);

@@ -107,11 +107,16 @@
 
 #include "private.h"
 #include "private_2.h"
+#include "../hookdsl/hookdsl_adapter.hpp"
 
 class win_syscalls : public syscalls_base
 {
 public:
     GSList* strings_to_free = nullptr;
+
+    std::unique_ptr<hookdsl::HookProgram> hookdsl_program;
+    std::unique_ptr<hookdsl::HookRuntime> hookdsl_runtime;
+    std::unique_ptr<DrakvufMemoryReader> hookdsl_memory;
 
     std::array<std::array<addr_t, 2>, 2> sst;
 

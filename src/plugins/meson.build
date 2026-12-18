@@ -8,6 +8,10 @@ plugin_sources = [
     'output_format/ostream.cpp'
 ]
 
+if get_option('plugin-syscalls') or get_option('plugin-hookdsl')
+    plugin_sources += 'hookdsl/hookdsl_adapter.cpp'
+endif
+
 if get_option('plugin-syscalls')
     plugin_sources += 'syscalls/syscalls.cpp'
     plugin_sources += 'syscalls/win.cpp'
@@ -258,7 +262,6 @@ endif
 
 if get_option('plugin-hookdsl')
     plugin_sources += 'hookdsl/hookdsl.cpp'
-    plugin_sources += 'hookdsl/hookdsl_adapter.cpp'
 
     config_h.set('ENABLE_PLUGIN_HOOKDSL', 1)
 endif

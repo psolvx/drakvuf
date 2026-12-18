@@ -284,6 +284,7 @@ public:
     explicit HookRuntime(const HookProgram& program);
 
     std::optional<uint64_t> resolve_usermode_symbol(const std::string& image, const std::string& symbol) const;
+    bool has_syscall(const std::string& syscall) const;
     std::optional<HookRequirements> syscall_requirements(
         const std::string& syscall, const std::string& process_image) const;
     std::optional<HookRequirements> usermode_requirements(

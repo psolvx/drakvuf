@@ -118,6 +118,7 @@ struct syscalls_config
     const char* syscalls_filter_file;
     const char* win32k_profile;
     bool disable_sysret;
+    const char* hookdsl_config;
 };
 
 // internal syscalls class

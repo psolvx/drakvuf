@@ -105,8 +105,12 @@
 #ifndef SYSCALLS_PRIVATE_H
 #define SYSCALLS_PRIVATE_H
 
+#include <memory>
+#include <vector>
+
 #include "plugins/plugins_ex.h"
 #include "plugins/plugin_utils.h"
+#include "libhookdsl/hookdsl.hpp"
 
 namespace syscalls_ns
 {
@@ -682,6 +686,7 @@ struct wrapper_t : public call_result_t
     const char* type = nullptr;
     uint16_t num = 0;
     addr_t kernel_rsp; // at the entry of the syscall's function, for a return trap of a call from user mode
+    std::vector<hookdsl::PendingInvocation> dsl_pending;
 };
 
 #define SYSCALL_EX(_name, _alias, _ret, ...)                     \

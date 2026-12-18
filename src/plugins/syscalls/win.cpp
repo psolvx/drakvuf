@@ -107,6 +107,7 @@
 #include <libvmi/libvmi.h>
 #include <assert.h>
 #include <algorithm>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -232,6 +233,19 @@ static event_response_t ret_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     if (wr->sc)
         info->trap->name = wr->sc->name;
     s->print_sysret(drakvuf, info, wr->num, exit_status_str);
+
+    if (s->hookdsl_runtime && wr && !wr->dsl_pending.empty())
+    {
+        auto hctx = make_hookdsl_context(
+            drakvuf, info, s->hookdsl_memory.get(), 0,
+            info && info->regs ? std::optional<uint64_t>(info->regs->rax) : std::nullopt,
+            true);
+        for (auto& pending : wr->dsl_pending)
+            s->hookdsl_runtime->complete_return(pending, hctx);
+        emit_hookdsl_events(s->m_output_format, drakvuf, info, *s->hookdsl_runtime);
+        emit_hookdsl_errors(s->m_output_format, drakvuf, info, *s->hookdsl_runtime);
+        wr->dsl_pending.clear();
+    }
 
     //Destroys this return trap, because it is specific for the RIP and not usable anymore. This was the trap being called when the physical address got computed.
     //Deletes this trap from the list of existing traps traps
@@ -437,6 +451,25 @@ static event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     auto num_args = sc ? sc->num_args : 0;
 
     auto args = extract_args(drakvuf, info, s->register_size, num_args);
+
+    std::vector<hookdsl::PendingInvocation> dsl_pending;
+    if (s->hookdsl_runtime && sc && s->hookdsl_runtime->has_syscall(sc->name))
+    {
+        if (info->trap)
+            info->trap->name = sc->name;
+        const std::string image = hookdsl_process_image(info);
+        auto requirements = s->hookdsl_runtime->syscall_requirements(sc->name, image);
+        if (requirements)
+        {
+            auto hctx = make_hookdsl_context_with_args(
+                drakvuf, info, s->hookdsl_memory.get(), args,
+                std::nullopt, requirements->uses_teb);
+            dsl_pending = s->hookdsl_runtime->invoke_syscall(sc->name, hctx);
+            emit_hookdsl_events(s->m_output_format, drakvuf, info, *s->hookdsl_runtime);
+            emit_hookdsl_errors(s->m_output_format, drakvuf, info, *s->hookdsl_runtime);
+        }
+    }
+
     auto [mode, module, parent_module] = get_syscall_retinfo(drakvuf, info, s);
     s->print_syscall(drakvuf, info, w->num, w->type, sc, std::move(args), mode, std::move(module), std::move(parent_module));
 
@@ -486,6 +519,7 @@ static event_response_t syscall_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
     wr->num = w->num;
     wr->type = w->type;
     wr->sc = w->sc;
+    wr->dsl_pending = std::move(dsl_pending);
 
     return VMI_EVENT_RESPONSE_NONE;
 }
@@ -575,7 +609,9 @@ bool win_syscalls::trap_syscall_table_entries(drakvuf_t drakvuf, vmi_instance_t 
         else
             symbol_name = definition->name;
 
-        if ( !this->filter.empty() && ( !symbol_name || (this->filter.find(symbol_name) == this->filter.end())))
+        bool hookdsl_required = this->hookdsl_runtime && symbol_name &&
+            this->hookdsl_runtime->has_syscall(symbol_name);
+        if ( !this->filter.empty() && !hookdsl_required && ( !symbol_name || (this->filter.find(symbol_name) == this->filter.end())))
         {
             PRINT_DEBUG("Syscall %s filtered out by syscalls filter file\n", symbol_name ? symbol_name : "<unknown>");
             continue;
@@ -618,6 +654,23 @@ win_syscalls::win_syscalls(drakvuf_t drakvuf, const syscalls_config* config, out
     : syscalls_base(drakvuf, config, output)
     , win32k_profile{ config->win32k_profile ?: "" }
 {
+    if (config->hookdsl_config)
+    {
+        try
+        {
+            this->hookdsl_program = std::make_unique<hookdsl::HookProgram>(
+                hookdsl::compile_config(config->hookdsl_config));
+            this->hookdsl_runtime = std::make_unique<hookdsl::HookRuntime>(*this->hookdsl_program);
+            this->hookdsl_memory = std::make_unique<DrakvufMemoryReader>(drakvuf);
+        }
+        catch (const std::exception& e)
+        {
+            fprintf(stderr, "[SYSCALLS] Failed to load hookdsl config %s: %s\n",
+                config->hookdsl_config, e.what());
+            throw -1;
+        }
+    }
+
     auto vmi = vmi_lock_guard(drakvuf);
 
     if ( !this->is32bit )
