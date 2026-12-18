@@ -83,6 +83,7 @@ struct retro_process
     addr_t eprocess = 0;
     vmi_pid_t pid = 0;
     vmi_pid_t ppid = 0;
+    std::string process_name;
     std::string image;
     uint32_t bitness = 0;
 };
@@ -107,6 +108,7 @@ void enumerate_process_visitor(drakvuf_t drakvuf, addr_t eprocess, void* visitor
     p.eprocess = eprocess;
     p.pid = data.pid;
     p.ppid = data.ppid;
+    p.process_name = data.name ? data.name : "";
     p.image = basename_lower(data.name);
     p.bitness = static_cast<uint32_t>(data.bitness);
     g_free(const_cast<char*>(data.name));
@@ -261,6 +263,9 @@ std::vector<hookdsl_retroactive_target> collect_hookdsl_retroactive_targets(
             target.hook = &hook;
             target.eprocess = process.eprocess;
             target.pid = process.pid;
+            target.ppid = process.ppid;
+            target.bitness = process.bitness;
+            target.process_name = process.process_name;
             target.image = *hook.image;
             target.rva = *hook.rva;
             out.push_back(std::move(target));
@@ -268,6 +273,53 @@ std::vector<hookdsl_retroactive_target> collect_hookdsl_retroactive_targets(
     }
 
     return out;
+}
+
+void emit_hookdsl_retroactive_event(output_format_t format,
+                                    drakvuf_t drakvuf,
+                                    const char* plugin_name,
+                                    const hookdsl::HookSpec& hook,
+                                    const hookdsl_retroactive_target& target,
+                                    const char* status,
+                                    addr_t address)
+{
+    std::optional<fmt::Qstr<std::string>> symbol_opt;
+    if (hook.symbol)
+        symbol_opt = fmt::Qstr<std::string>(*hook.symbol);
+
+    fmt::print(format, plugin_name, drakvuf, nullptr,
+        keyval("TimeStamp", TimeVal{UNPACK_TIMEVAL(g_get_real_time())}),
+        keyval("Event", fmt::Rstr("retroactive_hook")),
+        keyval("Status", fmt::Estr<std::string>(status ? status : "")),
+        keyval("PID", fmt::Nval(target.pid)),
+        keyval("PPID", fmt::Nval(target.ppid)),
+        keyval("RunningProcess", fmt::Qstr<std::string>(target.process_name)),
+        keyval("Bitness", fmt::Nval(static_cast<int>(target.bitness))),
+        keyval("Hook", fmt::Estr<std::string>(hook.id)),
+        keyval("Dll", fmt::Estr<std::string>(target.image)),
+        keyval("Symbol", symbol_opt),
+        keyval("RVA", fmt::Xval(target.rva)),
+        keyval("Address", fmt::Xval(address)),
+        keyval("EProcess", fmt::Xval(target.eprocess))
+    );
+}
+
+void emit_hookdsl_retroactive_summary(output_format_t format,
+                                      drakvuf_t drakvuf,
+                                      const char* plugin_name,
+                                      size_t configured,
+                                      size_t matched,
+                                      size_t request_ok,
+                                      size_t request_failed)
+{
+    fmt::print(format, plugin_name, drakvuf, nullptr,
+        keyval("TimeStamp", TimeVal{UNPACK_TIMEVAL(g_get_real_time())}),
+        keyval("Event", fmt::Rstr("retroactive_hooks")),
+        keyval("Configured", fmt::Nval(configured)),
+        keyval("Matched", fmt::Nval(matched)),
+        keyval("RequestOk", fmt::Nval(request_ok)),
+        keyval("RequestFailed", fmt::Nval(request_failed))
+    );
 }
 
 hookdsl::ReadResult DrakvufMemoryReader::read(const hookdsl::AddressSpace& as,

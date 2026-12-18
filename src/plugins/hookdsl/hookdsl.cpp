@@ -132,6 +132,17 @@ event_response_t running_hook_entry_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* i
     return extra->plugin->running_usermode_entry_cb(drakvuf, info);
 }
 
+void running_hook_install_cb(drakvuf_t drakvuf, void* extra, bool installed, addr_t func_addr)
+{
+    auto* target = static_cast<hookdsl_plugin::running_hook_extra*>(extra);
+    if (!target || !target->plugin || !target->target.hook)
+        return;
+
+    emit_hookdsl_retroactive_event(target->plugin->m_output_format, drakvuf, "hookdsl",
+                                   *target->target.hook, target->target,
+                                   installed ? "installed" : "install_failed", func_addr);
+}
+
 } // namespace
 
 bool hookdsl_plugin::request_usermode_hook_once(drakvuf_t drakvuf,
@@ -249,21 +260,39 @@ void hookdsl_plugin::install_retroactive_hooks(drakvuf_t drakvuf)
     if (!program_)
         return;
 
+    size_t configured = 0;
+    for (const auto& hook : program_->hooks)
+        if (hook.kind == hookdsl::HookKind::Usermode && hook.retroactive.enabled)
+            ++configured;
+
     auto targets = collect_hookdsl_retroactive_targets(drakvuf, *program_);
+    size_t requested = 0;
+    size_t failed = 0;
     for (const auto& target : targets)
     {
         auto extra = std::make_unique<running_hook_extra>();
         extra->plugin = this;
         extra->target_name = target.hook->id;
+        extra->target = target;
         auto* raw_extra = extra.get();
         running_hook_extras_.push_back(std::move(extra));
 
-        PRINT_DEBUG("[HOOKDSL] retroactive hook %s on %s pid %d\n",
-                    target.hook->id.c_str(), target.image.c_str(), static_cast<int>(target.pid));
-        drakvuf_request_userhook_on_running_process_rva(
+        bool ok = drakvuf_request_userhook_on_running_process_rva(
             drakvuf, target.eprocess, target.image, target.rva,
-            running_hook_entry_cb, raw_extra);
+            running_hook_entry_cb, raw_extra, running_hook_install_cb, raw_extra);
+        if (ok)
+        {
+            ++requested;
+        }
+        else
+        {
+            ++failed;
+            emit_hookdsl_retroactive_event(m_output_format, drakvuf, "hookdsl",
+                                           *target.hook, target, "request_failed", 0);
+        }
     }
+    emit_hookdsl_retroactive_summary(m_output_format, drakvuf, "hookdsl",
+                                     configured, targets.size(), requested, failed);
 }
 
 void hookdsl_plugin::wanted_hooks_for_dll(const std::string& dll_name,

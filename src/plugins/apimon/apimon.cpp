@@ -131,6 +131,8 @@ event_response_t dsl_usermode_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* in
 
 event_response_t dsl_running_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 
+void dsl_running_hook_install_cb(drakvuf_t drakvuf, void* extra, bool installed, addr_t func_addr);
+
 } // namespace
 
 
@@ -427,21 +429,39 @@ void apimon::dsl_install_retroactive_hooks(drakvuf_t drakvuf)
     if (!dsl_program_)
         return;
 
+    size_t configured = 0;
+    for (const auto& hook : dsl_program_->hooks)
+        if (hook.kind == hookdsl::HookKind::Usermode && hook.retroactive.enabled)
+            ++configured;
+
     auto targets = collect_hookdsl_retroactive_targets(drakvuf, *dsl_program_);
+    size_t requested = 0;
+    size_t failed = 0;
     for (const auto& target : targets)
     {
         auto extra = std::make_unique<dsl_running_hook_extra>();
         extra->plugin = this;
         extra->target_name = target.hook->id;
+        extra->target = target;
         auto* raw_extra = extra.get();
         dsl_running_hook_extras_.push_back(std::move(extra));
 
-        PRINT_DEBUG("[APIMON-HOOKDSL] retroactive hook %s on %s pid %d\n",
-                    target.hook->id.c_str(), target.image.c_str(), static_cast<int>(target.pid));
-        drakvuf_request_userhook_on_running_process_rva(
+        bool ok = drakvuf_request_userhook_on_running_process_rva(
             drakvuf, target.eprocess, target.image, target.rva,
-            dsl_running_hook_cb, raw_extra);
+            dsl_running_hook_cb, raw_extra, dsl_running_hook_install_cb, raw_extra);
+        if (ok)
+        {
+            ++requested;
+        }
+        else
+        {
+            ++failed;
+            emit_hookdsl_retroactive_event(m_output_format, drakvuf, "apimon",
+                                           *target.hook, target, "request_failed", 0);
+        }
     }
+    emit_hookdsl_retroactive_summary(m_output_format, drakvuf, "apimon",
+                                     configured, targets.size(), requested, failed);
 }
 
 namespace {
@@ -486,6 +506,17 @@ event_response_t dsl_running_hook_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* inf
         return VMI_EVENT_RESPONSE_NONE;
 
     return extra->plugin->dsl_running_entry_cb(drakvuf, info);
+}
+
+void dsl_running_hook_install_cb(drakvuf_t drakvuf, void* extra, bool installed, addr_t func_addr)
+{
+    auto* target = static_cast<apimon::dsl_running_hook_extra*>(extra);
+    if (!target || !target->plugin || !target->target.hook)
+        return;
+
+    emit_hookdsl_retroactive_event(target->plugin->m_output_format, drakvuf, "apimon",
+                                   *target->target.hook, target->target,
+                                   installed ? "installed" : "install_failed", func_addr);
 }
 
 } // namespace

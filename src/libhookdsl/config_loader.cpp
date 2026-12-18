@@ -512,9 +512,6 @@ HookProgram compile_program_from_json(const std::string& json_text) {
                         as.name = get_str(arg, "name");
                         if (as.name.empty()) throw CompileError("syscall arg name must not be empty");
                         as.type = get_opt_str(arg, "type").value_or("");
-                        as.dir = lower(get_opt_str(arg, "dir").value_or("in"));
-                        if (as.dir != "in" && as.dir != "out" && as.dir != "inout")
-                            throw CompileError("syscall arg dir must be in, out, or inout");
                         as.width = parse_width(arg, as.type, "syscall '" + std::string(key) + "' arg '" + as.name + "'");
                         spec.args.push_back(std::move(as));
                     }

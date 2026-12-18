@@ -233,6 +233,20 @@ static bool request_function_page(drakvuf_t drakvuf, drakvuf_trap_info_t* info, 
     return true;
 }
 
+static
+void notify_running_hook_install(drakvuf_t drakvuf, rh_data_t* rh_data, bool installed, addr_t func_addr)
+{
+    if (rh_data && rh_data->install_cb)
+        rh_data->install_cb(drakvuf, rh_data->install_extra, installed, func_addr);
+}
+
+static
+void fail_running_hook(drakvuf_t drakvuf, userhook* userhook_plugin, drakvuf_trap_info_t* info, rh_data_t* rh_data)
+{
+    notify_running_hook_install(drakvuf, rh_data, false, 0);
+    userhook_plugin->remove_running_trap(drakvuf, info->trap);
+}
+
 /**
  * This is the main logic behind `drakvuf_request_userhook_on_running_process`.
  * At this point the vcpu is in the context of target process, allowing us to
@@ -280,13 +294,13 @@ event_response_t hook_process_cb(
         addr_t dll_base = 0;
         if (!get_dll_base(drakvuf, rh_data->target_process, rh_data->dll_name, &dll_base))
         {
-            userhook_plugin->remove_running_trap(drakvuf, info->trap);
+            fail_running_hook(drakvuf, userhook_plugin, info, rh_data);
             return VMI_EVENT_RESPONSE_NONE;
         }
 
         if (!drakvuf_get_process_dtb(drakvuf, rh_data->target_process, &rh_data->target_process_dtb))
         {
-            userhook_plugin->remove_running_trap(drakvuf, info->trap);
+            fail_running_hook(drakvuf, userhook_plugin, info, rh_data);
             return VMI_EVENT_RESPONSE_NONE;
         }
 
@@ -298,14 +312,14 @@ event_response_t hook_process_cb(
         {
             if (rh_data->func_rva > std::numeric_limits<addr_t>::max() - dll_base)
             {
-                userhook_plugin->remove_running_trap(drakvuf, info->trap);
+                fail_running_hook(drakvuf, userhook_plugin, info, rh_data);
                 return VMI_EVENT_RESPONSE_NONE;
             }
             rh_data->func_addr = dll_base + rh_data->func_rva;
         }
         else if (!get_func_addr(drakvuf, ctx, dll_base, rh_data->func_name, &rh_data->func_addr))
         {
-            userhook_plugin->remove_running_trap(drakvuf, info->trap);
+            fail_running_hook(drakvuf, userhook_plugin, info, rh_data);
             return VMI_EVENT_RESPONSE_NONE;
         }
     }
@@ -319,14 +333,14 @@ event_response_t hook_process_cb(
             if (rh_data->state == HOOK_PAGEFAULT_RETRY)
             {
                 // We have already tried requesting page fault, so nothing more we can do.
-                userhook_plugin->remove_running_trap(drakvuf, info->trap);
+                fail_running_hook(drakvuf, userhook_plugin, info, rh_data);
                 return VMI_EVENT_RESPONSE_NONE;
             }
 
             // Otherwise request page fault, exit and wait for hook_process_cb to be hit again.
             if (request_function_page(drakvuf, info, vmi, userhook_plugin, rh_data, proc_data))
                 return VMI_EVENT_RESPONSE_NONE;
-            userhook_plugin->remove_running_trap(drakvuf, info->trap);
+            fail_running_hook(drakvuf, userhook_plugin, info, rh_data);
             return VMI_EVENT_RESPONSE_NONE;
         }
     }
@@ -343,7 +357,14 @@ event_response_t hook_process_cb(
     trap->breakpoint.addr = func_pa;
     trap->ttl = drakvuf_get_limited_traps_ttl(drakvuf);
     if (!userhook_plugin->add_running_trap(drakvuf, trap))
+    {
         rh_data_t::free_trap(trap);
+        notify_running_hook_install(drakvuf, rh_data, false, 0);
+    }
+    else
+    {
+        notify_running_hook_install(drakvuf, rh_data, true, trap_rh_data->func_addr);
+    }
 
     userhook_plugin->remove_running_trap(drakvuf, info->trap);
     return VMI_EVENT_RESPONSE_NONE;
@@ -367,7 +388,7 @@ event_response_t wait_for_target_process_cb(
     addr_t thread = drakvuf_get_current_thread(drakvuf, info);
     if (!thread)
     {
-        userhook_plugin->remove_running_trap(drakvuf, info->trap);
+        fail_running_hook(drakvuf, userhook_plugin, info, rh_data);
         return VMI_EVENT_RESPONSE_NONE;
     }
 
@@ -377,13 +398,13 @@ event_response_t wait_for_target_process_cb(
         addr_t trap_frame = 0;
         if (VMI_SUCCESS != vmi_read_addr_va(vmi, thread + userhook_plugin->offsets[KTHREAD_TRAPFRAME], 0, &trap_frame))
         {
-            userhook_plugin->remove_running_trap(drakvuf, info->trap);
+            fail_running_hook(drakvuf, userhook_plugin, info, rh_data);
             return VMI_EVENT_RESPONSE_NONE;
         }
 
         if (VMI_SUCCESS != vmi_read_addr_va(vmi, trap_frame + userhook_plugin->offsets[KTRAP_FRAME_RIP], 0, &rip))
         {
-            userhook_plugin->remove_running_trap(drakvuf, info->trap);
+            fail_running_hook(drakvuf, userhook_plugin, info, rh_data);
             return VMI_EVENT_RESPONSE_NONE;
         }
     } // Unlock vmi.
@@ -399,7 +420,10 @@ event_response_t wait_for_target_process_cb(
     trap->breakpoint.addr_type = ADDR_VA;
     trap->breakpoint.addr = rip;
     if (!userhook_plugin->add_running_trap(drakvuf, trap))
+    {
         rh_data_t::free_trap(trap);
+        notify_running_hook_install(drakvuf, rh_data, false, 0);
+    }
 
     userhook_plugin->remove_running_trap(drakvuf, info->trap);
     return VMI_EVENT_RESPONSE_NONE;
@@ -452,37 +476,45 @@ void drakvuf_request_userhook_on_running_process(
     userhook::get_instance(drakvuf).request_userhook_on_running_process(drakvuf, target_process, dll_name, func_name, cb, extra);
 }
 
-void userhook::request_userhook_on_running_process_rva(
+bool userhook::request_userhook_on_running_process_rva(
     drakvuf_t drakvuf,
     addr_t target_process,
     const std::string& dll_name,
     uint64_t rva,
     callback_t cb,
-    void* extra)
+    void* extra,
+    running_hook_install_cb_t install_cb,
+    void* install_extra)
 {
     vmi_pid_t target_pid;
     if (!drakvuf_get_process_pid(drakvuf, target_process, &target_pid))
-        return;
+        return false;
 
     drakvuf_trap_t* trap = new drakvuf_trap_t();
     trap->type = REGISTER;
     trap->ttl = UNLIMITED_TTL;
     trap->regaccess.type = CR3;
     trap->cb = wait_for_target_process_cb;
-    trap->data = new rh_data_t(this, target_process, target_pid, dll_name, rva, cb, extra);
+    trap->data = new rh_data_t(this, target_process, target_pid, dll_name, rva, cb, extra, install_cb, install_extra);
     if (!add_running_trap(drakvuf, trap))
+    {
         rh_data_t::free_trap(trap);
+        return false;
+    }
+    return true;
 }
 
-void drakvuf_request_userhook_on_running_process_rva(
+bool drakvuf_request_userhook_on_running_process_rva(
     drakvuf_t drakvuf,
     addr_t target_process,
     const std::string& dll_name,
     uint64_t rva,
     callback_t cb,
-    void* extra)
+    void* extra,
+    running_hook_install_cb_t install_cb,
+    void* install_extra)
 {
-    userhook::get_instance(drakvuf).request_userhook_on_running_process_rva(drakvuf, target_process, dll_name, rva, cb, extra);
+    return userhook::get_instance(drakvuf).request_userhook_on_running_process_rva(drakvuf, target_process, dll_name, rva, cb, extra, install_cb, install_extra);
 }
 
 

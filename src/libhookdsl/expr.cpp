@@ -34,7 +34,7 @@ std::vector<Token> tokenize(const std::string& s) {
             ++i;
             continue;
         }
-        static const char* two_ops[] = {"==", "!=", "<=", ">=", "<<", ">>"};
+        static const char* two_ops[] = {"==", "!=", "<=", ">="};
         bool matched = false;
         for (const char* op : two_ops) {
             if (i + 1 < s.size() && s.compare(i, 2, op) == 0) {
@@ -474,6 +474,8 @@ EvalResult CompiledExpr::run(const EvalContext& ctx) const {
                 else if (ins.op == Op::BitOr) stack.push_back(a | b);
                 else if (ins.op == Op::Eq) stack.push_back(a == b ? 1 : 0);
                 else if (ins.op == Op::Ne) stack.push_back(a != b ? 1 : 0);
+                // Comparisons are signed 64-bit. Use nt_success(ret) for NTSTATUS checks;
+                // pointer/range comparisons are signed and must not be used for high-bit-set addresses.
                 else if (ins.op == Op::Gt) stack.push_back(static_cast<int64_t>(a) > static_cast<int64_t>(b) ? 1 : 0);
                 else if (ins.op == Op::Ge) stack.push_back(static_cast<int64_t>(a) >= static_cast<int64_t>(b) ? 1 : 0);
                 else if (ins.op == Op::Lt) stack.push_back(static_cast<int64_t>(a) < static_cast<int64_t>(b) ? 1 : 0);

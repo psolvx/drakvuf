@@ -149,6 +149,7 @@ public:
     {
         apimon* plugin = nullptr;
         std::string target_name;
+        hookdsl_retroactive_target target;
     };
 
     apimon(drakvuf_t drakvuf, const apimon_config* config, output_format_t output);
@@ -178,7 +179,6 @@ public:
                                         const dll_view_t* dll,
                                         const plugin_target_config_entry_t& entry);
     void dsl_install_retroactive_hooks(drakvuf_t drakvuf);
-    bool has_dsl_usermode() const { return !dsl_wanted_hooks.empty(); }
 
     std::map<std::pair<uint64_t, addr_t>, std::unique_ptr<libhook::ReturnHook>> ret_hooks;
 

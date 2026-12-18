@@ -38,6 +38,9 @@ struct hookdsl_retroactive_target
     const hookdsl::HookSpec* hook = nullptr;
     addr_t eprocess = 0;
     vmi_pid_t pid = 0;
+    vmi_pid_t ppid = 0;
+    uint32_t bitness = 0;
+    std::string process_name;
     std::string image;
     uint64_t rva = 0;
 };
@@ -45,6 +48,22 @@ struct hookdsl_retroactive_target
 std::vector<hookdsl_retroactive_target> collect_hookdsl_retroactive_targets(
     drakvuf_t drakvuf,
     const hookdsl::HookProgram& program);
+
+void emit_hookdsl_retroactive_event(output_format_t format,
+                                    drakvuf_t drakvuf,
+                                    const char* plugin_name,
+                                    const hookdsl::HookSpec& hook,
+                                    const hookdsl_retroactive_target& target,
+                                    const char* status,
+                                    addr_t address);
+
+void emit_hookdsl_retroactive_summary(output_format_t format,
+                                      drakvuf_t drakvuf,
+                                      const char* plugin_name,
+                                      size_t configured,
+                                      size_t matched,
+                                      size_t request_ok,
+                                      size_t request_failed);
 
 std::string hookdsl_process_image(const drakvuf_trap_info_t* info);
 

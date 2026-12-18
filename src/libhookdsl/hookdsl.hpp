@@ -222,7 +222,6 @@ struct FieldSpec {
 struct ArgSpec {
     std::string name;
     std::string type;
-    std::string dir;
     uint8_t width = 0;
 };
 

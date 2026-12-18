@@ -361,10 +361,10 @@ void test_typed_fields_and_arg_metadata() {
         "NtSetInformationThread": {
           "argc": 4,
           "args": [
-            {"name": "ThreadHandle", "type": "HANDLE", "dir": "in"},
-            {"name": "ThreadInformationClass", "type": "u32", "dir": "in"},
-            {"name": "ThreadInformation", "type": "ptr", "dir": "in"},
-            {"name": "ThreadInformationLength", "type": "u8", "dir": "in"}
+            {"name": "ThreadHandle", "type": "HANDLE"},
+            {"name": "ThreadInformationClass", "type": "u32"},
+            {"name": "ThreadInformation", "type": "ptr"},
+            {"name": "ThreadInformationLength", "type": "u8"}
           ]
         }
       },

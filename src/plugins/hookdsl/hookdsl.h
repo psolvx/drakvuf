@@ -36,6 +36,7 @@ public:
     {
         hookdsl_plugin* plugin = nullptr;
         std::string target_name;
+        hookdsl_retroactive_target target;
     };
 
     void emit_pending_events(drakvuf_t drakvuf, drakvuf_trap_info_t* info);

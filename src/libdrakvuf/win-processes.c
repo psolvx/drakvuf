@@ -2147,13 +2147,16 @@ bool win_get_tid_from_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_
 
 bool win_get_pid_from_thread_handle(drakvuf_t drakvuf, drakvuf_trap_info_t* info, addr_t handle, vmi_pid_t* pid)
 {
+    if (!pid)
+        return false;
+
     if (handle == 0 || handle == UINT64_MAX - 1)
     {
         *pid = info->proc_data.pid;
-        return false;
+        return true;
     }
 
-    if (!info->proc_data.base_addr || !pid)
+    if (!info->proc_data.base_addr)
         return false;
 
     addr_t obj = drakvuf_get_obj_by_handle(drakvuf, info->proc_data.base_addr, handle);

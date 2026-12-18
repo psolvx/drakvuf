@@ -480,6 +480,16 @@ fn param_auto(
     match ty {
         Type::PtrMut(inner, 1) | Type::PtrConst(inner, 1) => {
             if matches!(**inner, Type::Void) {
+                if bytes_param.is_some() || count_param.is_some() {
+                    let mut auto = Auto::array(Auto::scalar("u8"));
+                    auto.max_bytes = Some(auto.max_bytes.unwrap_or(65536).min(256));
+                    if let Some(idx) = bytes_param {
+                        auto.bytes_expr = Some(format!("arg{idx}"));
+                    } else if let Some(idx) = count_param {
+                        auto.count_expr = Some(format!("arg{idx}"));
+                    }
+                    return (auto, true);
+                }
                 return (Auto::ptr(), true);
             }
             let inner_res = resolve_type(index, inner, unicode, 0, &mut stack);
